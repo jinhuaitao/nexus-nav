@@ -48,6 +48,7 @@ function runWrangler(args) {
       cwd: root,
       encoding: 'utf8',
       shell: process.platform === 'win32',
+      timeout: 120000,
     });
     if (r.error && r.error.code === 'ENOENT') continue;
     return r;

@@ -1,5 +1,25 @@
 /**
- * Cloudflare Worker Navigation Site v22.9.1 (Settings Sync Edition)
+ * Cloudflare Worker Navigation Site v22.9.2 (Security Hardening Edition)
+ *
+ * Changelog (v22.9.2 Security Hardening Edition):
+ * - [SEC] 口令哈希升级为 PBKDF2-HMAC-SHA256（100,000 次迭代 + 16 字节随机盐），
+ *         记录格式 { algo: 'pbkdf2-sha256', iterations, salt, password }。
+ *         兼容旧数据：无 algo 的记录仍按旧算法（加盐 SHA-256 / 无盐 SHA-256）校验，
+ *         校验通过后登录时自动以新格式重写，用户无感知。
+ * - [SEC] 会话令牌改为「哈希后存储」：R2 里只存 sha256(token)，即使 R2 被读取或备份外泄，
+ *         也无法直接拿到可用的会话凭据；登出/校验同样按哈希定位。
+ * - [SEC] HTML 响应新增 CSP（随机 nonce + 域名白名单 + frame-ancestors 'none' 等），
+ *         并移除所有内联事件处理器（onerror/onload/onload=onTurnstileApiLoad）；
+ *         为 Alpine / Sortable / FontAwesome 增加 SRI（sha384 + crossorigin）。
+ * - [SEC] /api/meta 改为必须登录 + 按 IP 限流（30 次/10 分钟）；重定向逐跳校验（最多 3 跳）、
+ *         仅解析 HTML、响应体超过 512KB 截断；isSafeTarget 的 IPv6 规则收紧为「仅允许全球单播 2000::/3」，
+ *         封堵 IPv4 映射地址（如 [::ffff:127.0.0.1]）绕过。
+ * - [SEC] 移除全局通配 CORS（Access-Control-Allow-Origin: *），API 仅同源可用。
+ * - [SEC] /api/setup 增加口令长度校验（≥ 8 位）与写后回读校验，避免并发初始化竞态；
+ *         登录/初始化接口对非法 JSON 返回 400 而非 500。
+ * - [SEC] 500 响应不再回显内部异常信息（仅服务端日志记录）。
+ * - [HARD] 登录成功时顺带清理过期的 session_* / login_fail_* / diag_* 对象，避免 R2 键无限累积。
+ * - [DOC] 版本号与 package.json 对齐；README 补齐自测说明与 v22.9.2 变更。
  *
  * Changelog (v22.9.1 Settings Sync Edition):
  * - [FIX] 退出登录后视觉设置失效：登录态保存设置只写 R2、不写本地，且 GET /api/data 在无 token 时
@@ -36,7 +56,8 @@
  *          两个按需渲染的弹窗改用纯 CSS 进场动画 .modal-pop（节点插入即播放）。
  * - [NOTE] 这类时序 bug **jsdom 测不出来**：浏览器在每个事件监听器返回后都会做一次
  *          微任务检查点，jsdom 不做。实测同一份代码 jsdom 全绿、真实 Chrome 里弹窗开不起来，
- *          因此补了一套真实浏览器回归测试（见 README 第十一节）。
+ *          因此修改这块后必须在真实浏览器里按 README 第十节 / 第十二节的清单手动验证
+ *          （仓库未附带浏览器自动化测试脚本；scripts/selftest.mjs 只做静态不变量断言）。
  *
  * Changelog (v22.7 Autofill Off Edition):
  * - [FIX]  「每次刷新账号被填进搜索框」的**根因**：登录弹窗原本用 x-show 隐藏，
@@ -147,7 +168,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.9.1";
+const APP_VERSION = "22.9.2";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -195,10 +216,13 @@ const HTML_TEMPLATE = (context) => `
     <link rel="apple-touch-icon" href="${SITE_ICON}">
     
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- 🟢 SRI：Alpine / Sortable / FontAwesome 锁定哈希，CDN 被篡改时浏览器直接拒载。
+         Tailwind CDN 的脚本是运行时按页面生成 CSS 的，没有固定内容、无法加 SRI；
+         Google Fonts 的 CSS 会按 UA 返回不同内容，同样无法加 SRI —— 两者已由 CSP 的域名白名单兜底。 -->
     <script src="https://cdn.tailwindcss.com"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.3/dist/cdn.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css">
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.3/dist/cdn.min.js" integrity="sha384-Rpe/8orFUm5Q1GplYBHxbuA8Az8O8C5sAoOsdbRWkqPjKFaxPgGZipj4zeHL7lxX" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js" integrity="sha384-eeLEhtwdMwD3X9y+8P3Cn7Idl/M+w8H4uZqkgD/2eJVkWIN1yKzEj6XegJ9dL3q0" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css" integrity="sha384-blOohCVdhjmtROpu8+CfTnUWham9nkX7P7OZQMst+RUnhtoY/9qemFAkIKOYxDI3" crossorigin="anonymous">
     
     <style>
         [x-cloak] { display: none !important; }
@@ -331,8 +355,8 @@ const HTML_TEMPLATE = (context) => `
         .memo-area { resize: none; outline: none; border: none; background: transparent; font-family: inherit; line-height: 1.6; }
         ::-webkit-scrollbar { width: 0px; }
     </style>
-    <script>window.CF_COORDS = ${JSON.stringify(context.coords)};window.TURNSTILE_CFG = ${JSON.stringify(context.turnstile || { enabled: false, siteKey: '', mode: 'strict' })};window.onTurnstileApiLoad = function () { window.__tsApiReady = true; };</script>
-    ${(context.turnstile && context.turnstile.enabled) ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileApiLoad" async defer></script>' : ''}
+    <script nonce="${context.nonce}">window.CF_COORDS = ${JSON.stringify(context.coords)};window.TURNSTILE_CFG = ${JSON.stringify(context.turnstile || { enabled: false, siteKey: '', mode: 'strict' })};</script>
+    ${(context.turnstile && context.turnstile.enabled) ? `<script nonce="${context.nonce}" src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>` : ''}
 </head>
 <body x-data="app()" :class="{ 'light-theme': theme === 'light', 'editing': editMode }" @click="closeMenu()" @keydown.window="handleKeydown($event)" @contextmenu.prevent>
 
@@ -498,7 +522,7 @@ const HTML_TEMPLATE = (context) => `
                         </div>
                         <div class="auth-field">
                             <i class="fa-solid fa-lock auth-field-icon"></i>
-                            <input :type="pwdVisible ? 'text' : 'password'" x-model="authForm.password" autocomplete="current-password" aria-label="密码" placeholder="密码" class="search-input auth-input auth-input-pwd w-full py-3.5 rounded-xl text-sm" required @keyup="checkCaps($event)" @keydown="checkCaps($event)">
+                            <input :type="pwdVisible ? 'text' : 'password'" x-model="authForm.password" autocomplete="current-password" aria-label="密码" :placeholder="needsSetup ? '密码（至少 8 位）' : '密码'" :minlength="needsSetup ? 8 : null" class="search-input auth-input auth-input-pwd w-full py-3.5 rounded-xl text-sm" required @keyup="checkCaps($event)" @keydown="checkCaps($event)">
                             <button type="button" @click="pwdVisible = !pwdVisible" aria-label="显示或隐藏密码" tabindex="-1" class="auth-eye"><i class="fa-solid text-xs" :class="pwdVisible ? 'fa-eye-slash' : 'fa-eye'"></i></button>
                         </div>
 
@@ -532,7 +556,7 @@ const HTML_TEMPLATE = (context) => `
                 <input type="text" x-model="linkForm.title" placeholder="标题 (自动获取)" class="search-input w-full p-3 rounded-xl">
                 <input type="text" x-model="linkForm.desc" placeholder="描述 (可选)" class="search-input w-full p-3 rounded-xl">
                 <div class="relative"><select x-model="linkForm.groupId" class="search-input w-full p-3 pl-10 rounded-xl appearance-none cursor-pointer" style="background-color: var(--modal-bg)"><template x-for="g in groups" :key="g.id"><option :value="g.id" x-text="g.name"></option></template></select><i class="fa-solid fa-folder absolute left-3.5 top-3.5 opacity-40 pointer-events-none"></i><i class="fa-solid fa-chevron-down absolute right-3.5 top-3.5 opacity-40 pointer-events-none text-xs"></i></div>
-                <div class="flex gap-3"><div class="flex-1 relative"><input type="text" x-model="linkForm.iconUrl" placeholder="图标 URL" class="search-input w-full p-3 pl-9 rounded-xl text-sm"><img :src="linkForm.iconUrl || 'about:blank'" class="absolute left-2.5 top-2.5 w-5 h-5 rounded object-contain opacity-50" onerror="this.style.display='none'" onload="this.style.display='block'"></div><div class="flex items-center justify-center px-4 rounded-xl cursor-pointer border transition select-none" :class="linkForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-gray-500/20 bg-gray-500/5 text-gray-400'" @click="linkForm.isPrivate = !linkForm.isPrivate" title="隐私模式"><i class="fa-solid" :class="linkForm.isPrivate ? 'fa-lock' : 'fa-lock-open'"></i></div></div>
+                <div class="flex gap-3"><div class="flex-1 relative"><input type="text" x-model="linkForm.iconUrl" placeholder="图标 URL" class="search-input w-full p-3 pl-9 rounded-xl text-sm"><img :src="linkForm.iconUrl || 'about:blank'" class="absolute left-2.5 top-2.5 w-5 h-5 rounded object-contain opacity-50" @error="$el.style.display='none'" @load="$el.style.display='block'"></div><div class="flex items-center justify-center px-4 rounded-xl cursor-pointer border transition select-none" :class="linkForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-gray-500/20 bg-gray-500/5 text-gray-400'" @click="linkForm.isPrivate = !linkForm.isPrivate" title="隐私模式"><i class="fa-solid" :class="linkForm.isPrivate ? 'fa-lock' : 'fa-lock-open'"></i></div></div>
             </div>
             <div class="mt-8 flex gap-3"><button @click="modals.link = false" class="flex-1 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 transition font-medium" style="color: var(--text-secondary)">取消</button><button @click="saveLink()" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20">保存</button></div>
         </div>
@@ -647,7 +671,7 @@ const HTML_TEMPLATE = (context) => `
         <span x-text="toast.msg" class="text-sm font-semibold" style="color: var(--text-primary)"></span>
     </div>
 
-    <script>
+    <script nonce="${context.nonce}">
         function app() {
             return {
                 groups: [], search: '', timeStr: '', weather: { temp: null, code: null, icon: null, desc: '' },
@@ -963,7 +987,7 @@ const HTML_TEMPLATE = (context) => `
                 // 兜底校验：上面两条路径已经把顺序做对了，但 Alpine 的内部字段毕竟不是公开契约。
                 // 这里在 $nextTick 里把真实 DOM 顺序与数据顺序逐一比对，只要对不上就提升该分组的
                 // 渲染版本号，让 x-for 的 key 全部失效并整块重建 —— 用一次重建换 100% 正确。
-                // 正常路径下这个分支不会触发（回归测试断言了这一点）。
+                // 正常路径下这个分支不会触发（开发时反复拖拽验证过）。
                 verifyGridOrder(groupIds) {
                     this.$nextTick(() => {
                         const seen = new Set();
@@ -1008,7 +1032,7 @@ const HTML_TEMPLATE = (context) => `
                 async deleteLink(linkId, groupId) { this.askConfirm('删除后不可恢复，确定移除该链接？', async () => { const group = this.groups.find(g => String(g.id) === String(groupId)); if(group) { group.items = group.items.filter(i => String(i.id) !== String(linkId)); await this.saveAll(); this.modals.link = false; this.closeMenu(); this.showToast('已删除'); } }, { okText: '移除' }); },
 
                 openLinkModal(groupId = null) { const defaultGroup = groupId || (this.groups.length > 0 ? this.groups[0].id : null); if(!defaultGroup && !groupId) return this.showToast('请先创建分组', 'error'); this.linkForm = { id: null, groupId: defaultGroup, title: '', url: '', desc: '', iconUrl: '', isPrivate: false }; this.modals.link = true; },
-                async fetchMetadata() { if(!this.linkForm.url || this.linkForm.title || this.status.fetchingMeta) return; if (!this.linkForm.url.startsWith('http')) this.linkForm.url = 'https://' + this.linkForm.url; this.status.fetchingMeta = true; try { const res = await fetch('/api/meta?url=' + encodeURIComponent(this.linkForm.url)); if(res.ok) { const data = await res.json(); if(data.title) this.linkForm.title = data.title; if(data.description && !this.linkForm.desc) this.linkForm.desc = data.description.substring(0, 50); if(!this.linkForm.iconUrl) this.linkForm.iconUrl = data.icon || \`https://icons.duckduckgo.com/ip3/\${new URL(this.linkForm.url).hostname}.ico\`; } } catch(e) {} this.status.fetchingMeta = false; },
+                async fetchMetadata() { if(!this.linkForm.url || this.linkForm.title || this.status.fetchingMeta) return; if (!this.linkForm.url.startsWith('http')) this.linkForm.url = 'https://' + this.linkForm.url; this.status.fetchingMeta = true; try { const res = await fetch('/api/meta?url=' + encodeURIComponent(this.linkForm.url), { headers: this.token ? { 'Authorization': this.token } : {} }); if(res.status === 401) { this.showToast('登录已过期，请重新登录', 'error'); } else if(res.ok) { const data = await res.json(); if(data.title) this.linkForm.title = data.title; if(data.description && !this.linkForm.desc) this.linkForm.desc = data.description.substring(0, 50); if(!this.linkForm.iconUrl) this.linkForm.iconUrl = data.icon || \`https://icons.duckduckgo.com/ip3/\${new URL(this.linkForm.url).hostname}.ico\`; } } catch(e) {} this.status.fetchingMeta = false; },
                 
                 // 🟢 FIXED: In-Place Edit
                 saveLink() { 
@@ -1122,7 +1146,8 @@ const HTML_TEMPLATE = (context) => `
                             this.turnstileToken = '';
                             try { if (window.turnstile && this.tsWidgetId !== null) window.turnstile.reset(this.tsWidgetId); } catch (e) {}
                         } else {
-                            this.showToast('用户名或密码错误', 'error'); this.authForm.password = ''; this.resetTurnstile();
+                            const d = await res.json().catch(() => ({}));
+                            this.showToast(d.message || '用户名或密码错误', 'error'); this.authForm.password = ''; this.resetTurnstile();
                         }
                     } catch(e) { this.showToast('网络异常，请稍后重试', 'error'); }
                     this.status.submitting = false;
@@ -1345,7 +1370,7 @@ const HTML_TEMPLATE = (context) => `
             }
         }
     </script>
-    <script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){});});}</script>
+    <script nonce="${context.nonce}">if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){});});}</script>
 </body>
 </html>
 `;
@@ -1356,30 +1381,82 @@ async function hashText(text) {
     return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// 🟢 会话：服务端随机令牌，存 R2，30 天过期。令牌本身不含任何口令信息。
+// 🟢 会话：服务端随机令牌，R2 里只存 sha256(令牌)，30 天过期。
+// 令牌本身不含任何口令信息；即使 R2 被读取或备份外泄，拿到的也只是哈希，无法当作 Bearer 令牌使用。
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 function randomHex(bytes = 32) {
     const buf = new Uint8Array(bytes);
     crypto.getRandomValues(buf);
     return Array.from(buf).map(b => b.toString(16).padStart(2, '0')).join('');
 }
+async function sessionKey(raw) { return 'session_' + (await hashText(raw)); }
 async function createSession(env, username) {
     const raw = randomHex(32);
-    await env.NAV_R2.put('session_' + raw, JSON.stringify({ u: username, exp: Date.now() + SESSION_TTL }));
+    await env.NAV_R2.put(await sessionKey(raw), JSON.stringify({ u: username, exp: Date.now() + SESSION_TTL }));
     return 'Bearer ' + raw;
 }
-/** 校验用户名/口令；兼容旧数据（无 salt 时按原算法比对） */
+
+// 🟢 口令哈希：PBKDF2-HMAC-SHA256（10 万次迭代 + 16 字节随机盐）。
+// 旧记录（无 algo 字段）仍按旧算法校验，登录成功后自动升级为新格式，用户无感知。
+const PBKDF2_ALGO = 'pbkdf2-sha256';
+const PBKDF2_ITERATIONS = 100000;
+function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+}
+function bytesToHex(buf) {
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function pbkdf2Hash(password, saltHex, iterations = PBKDF2_ITERATIONS) {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: hexToBytes(saltHex), iterations, hash: 'SHA-256' }, key, 256);
+    return bytesToHex(bits);
+}
+/** 生成新格式凭据记录 */
+async function makeCreds(username, password) {
+    const salt = randomHex(16);
+    return { username, algo: PBKDF2_ALGO, iterations: PBKDF2_ITERATIONS, salt, password: await pbkdf2Hash(password, salt) };
+}
+/** 校验用户名/口令。成功返回 { username, needsUpgrade }，失败返回 null */
 async function verifyCreds(env, username, password) {
+    if (typeof username !== 'string' || typeof password !== 'string' || !password) return null;
     const storedObj = await env.NAV_R2.get('admin_hash');
     const stored = storedObj ? await storedObj.json() : null;
     if (!stored || !stored.username || username !== stored.username) return null;
+    if (stored.algo === PBKDF2_ALGO) {
+        if (!stored.salt || typeof stored.password !== 'string') return null;
+        const iterations = Number(stored.iterations) > 0 ? Number(stored.iterations) : PBKDF2_ITERATIONS;
+        const derived = await pbkdf2Hash(password, stored.salt, iterations);
+        return safeEqual(derived, stored.password) ? { username: stored.username, needsUpgrade: iterations < PBKDF2_ITERATIONS } : null;
+    }
+    // 旧格式：有 salt 按「盐 + 口令」SHA-256，无 salt 按最初的无盐 SHA-256
     const hashed = stored.salt ? await hashText(stored.salt + password) : await hashText(password);
-    return safeEqual(hashed, stored.password) ? stored : null;
+    return safeEqual(hashed, stored.password) ? { username: stored.username, needsUpgrade: true } : null;
 }
 async function revokeSession(env, header) {
     if (header && header.startsWith('Bearer ')) {
         const raw = header.slice(7);
-        if (/^[a-f0-9]{64}$/.test(raw)) await env.NAV_R2.delete('session_' + raw);
+        if (/^[a-f0-9]{64}$/.test(raw)) await env.NAV_R2.delete(await sessionKey(raw));
+    }
+}
+
+/** 清理过期的会话与限流计数（R2 没有 TTL，登录成功时顺带做一次；失败不影响登录） */
+async function pruneExpired(env) {
+    const now = Date.now();
+    for (const prefix of ['session_', 'login_fail_', 'diag_', 'meta_']) {
+        try {
+            const list = await env.NAV_R2.list({ prefix, limit: 500 });
+            for (const o of (list.objects || [])) {
+                if (!o || !o.key) continue;
+                const obj = await env.NAV_R2.get(o.key);
+                if (!obj) continue;
+                let rec = null;
+                try { rec = await obj.json(); } catch { /* 损坏记录按过期处理 */ }
+                const exp = rec ? (prefix === 'session_' ? rec.exp : rec.until) : 0;
+                if (!rec || !exp || exp <= now) await env.NAV_R2.delete(o.key);
+            }
+        } catch (e) { /* 忽略清理失败 */ }
     }
 }
 
@@ -1533,29 +1610,77 @@ async function adjudicateTurnstile(cfToken, ts, ip, clientError) {
     return { pass: true, warning: tsWarningText(result, ts.mode), codes: result.codes };
 }
 
-/** SSRF 防护：只放行 http/https，拦截 localhost / 内网 / 保留地址 */
+/** SSRF 防护：只放行 http/https，拦截 localhost / 内网 / 保留地址；IPv6 仅允许全球单播 2000::/3 */
 function isSafeTarget(rawUrl) {
     let u;
     try { u = new URL(rawUrl); } catch { return false; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!host) return false;
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
         host.endsWith('.internal') || host.endsWith('.home.arpa')) return false;
-    if (host.includes(':')) { // IPv6
-        if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) return false;
-        return true;
+    if (host.includes(':')) {
+        // IPv6：只允许全球单播 2000::/3。::1、::、fc/fd、fe80 以及 IPv4 映射地址
+        // （[::ffff:127.0.0.1] 会被 URL 规范化为 ::ffff:7f00:1）全部拦截。
+        return /^[23][0-9a-f]{3}:/.test(host);
     }
     const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (m) {
-        const a = Number(m[1]), b = Number(m[2]);
-        if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-        if (a === 169 && b === 254) return false;                 // link-local
-        if (a === 172 && b >= 16 && b <= 31) return false;        // 172.16/12
-        if (a === 192 && b === 168) return false;                 // 192.168/16
-        if (a === 100 && b >= 64 && b <= 127) return false;       // CGNAT 100.64/10
+        const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
+        if (a === 0 || a === 10 || a === 127 || a >= 224) return false;        // 0/8, 10/8, 127/8, 224/4, 240/4
+        if (a === 169 && b === 254) return false;                             // link-local
+        if (a === 172 && b >= 16 && b <= 31) return false;                    // 172.16/12
+        if (a === 192 && b === 168) return false;                             // 192.168/16
+        if (a === 100 && b >= 64 && b <= 127) return false;                   // CGNAT 100.64/10
+        if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;       // 192.0.0/24, 192.0.2/24
+        if (a === 198 && (b === 18 || b === 19)) return false;                // 198.18/15
+        if (a === 198 && b === 51 && c === 100) return false;                 // TEST-NET-2
+        if (a === 203 && b === 0 && c === 113) return false;                  // TEST-NET-3
     }
     return true;
+}
+
+/** 逐跳校验重定向的安全抓取（最多 maxHops 跳）。任何一跳目标不合法即抛错 */
+async function safeFetch(startUrl, { maxHops = 3, timeoutMs = 4000, headers } = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        let current = startUrl;
+        for (let hop = 0; hop <= maxHops; hop++) {
+            if (!isSafeTarget(current)) throw new Error('url_not_allowed');
+            const res = await fetch(current, { headers, redirect: 'manual', signal: controller.signal });
+            if (res.status >= 300 && res.status < 400) {
+                const loc = res.headers.get('Location');
+                if (!loc) return res;
+                if (hop === maxHops) throw new Error('too_many_redirects');
+                current = new URL(loc, current).href;
+                continue;
+            }
+            return res;
+        }
+        throw new Error('too_many_redirects');
+    } finally { clearTimeout(timer); }
+}
+
+/** 把响应体限制在 maxBytes 内（超出即截断并结束流），避免超大页面打爆 Worker 内存 */
+function limitedBody(response, maxBytes) {
+    if (!response.body) return response;
+    let seen = 0;
+    const limiter = new TransformStream({
+        transform(chunk, controller) {
+            if (seen >= maxBytes) { try { controller.terminate(); } catch (e) {} return; }
+            const remain = maxBytes - seen;
+            if (chunk.byteLength > remain) {
+                controller.enqueue(chunk.slice(0, remain));
+                seen = maxBytes;
+                try { controller.terminate(); } catch (e) {}
+                return;
+            }
+            seen += chunk.byteLength;
+            controller.enqueue(chunk);
+        }
+    });
+    return new Response(response.body.pipeThrough(limiter), { status: response.status, headers: response.headers });
 }
 
 class MetaHandler {
@@ -1583,8 +1708,10 @@ class MetaHandler {
 export default {
     async fetch(request, env) {
         const url = new URL(request.url); const path = url.pathname;
-        const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store" };
-        if (request.method === "OPTIONS") return new Response(null, { headers: cors });
+        // 仅同源使用的 API 安全响应头。不再下发通配 CORS（Access-Control-Allow-Origin: *）：
+        // 前端与 API 由同一个 Worker 提供，跨站读取既无必要，也会放大未来任何凭据处理失误的影响面。
+        const secHeaders = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store" };
+        if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: secHeaders });
 
         try {
             // PWA Manifest Route
@@ -1609,7 +1736,7 @@ export default {
                         }
                     ]
                 };
-                return new Response(JSON.stringify(manifest), { headers: { "Content-Type": "application/json", ...cors } });
+                return new Response(JSON.stringify(manifest), { headers: { "Content-Type": "application/json", ...secHeaders } });
             }
 
             // Service Worker Route
@@ -1622,33 +1749,65 @@ export default {
                 const coords = { lat: request.cf?.latitude || null, lon: request.cf?.longitude || null };
                 const ts = await resolveTurnstile(env);
                 const turnstile = { enabled: ts.enabled, siteKey: ts.enabled ? ts.siteKey : '', mode: ts.mode };
-                return new Response(HTML_TEMPLATE({ coords, turnstile }), { headers: { "Content-Type": "text/html;charset=UTF-8", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache" } });
+                // 每次请求生成一次性 nonce，只信任带 nonce 的内联脚本 + 白名单 CDN。
+                // 'unsafe-eval' 是 Alpine 的硬需求（它用 Function 求值 x-data / @click 表达式），
+                // style-src 的 'unsafe-inline' 是因为页面大量使用内联 style 与 Alpine 的 :style 绑定。
+                const nonce = randomHex(16);
+                const csp = [
+                    "default-src 'self'",
+                    `script-src 'self' 'nonce-${nonce}' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://challenges.cloudflare.com`,
+                    "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://fonts.googleapis.com",
+                    "font-src 'self' https://cdnjs.cloudflare.com https://fonts.gstatic.com data:",
+                    "img-src 'self' data: blob: https:",
+                    "media-src 'self' blob: https:",
+                    "connect-src 'self' https://api.open-meteo.com https://challenges.cloudflare.com",
+                    "frame-src https://challenges.cloudflare.com",
+                    "worker-src 'self'",
+                    "manifest-src 'self'",
+                    "object-src 'none'",
+                    "base-uri 'none'",
+                    "form-action 'self'",
+                    "frame-ancestors 'none'",
+                ].join("; ");
+                return new Response(HTML_TEMPLATE({ coords, turnstile, nonce }), { headers: { "Content-Type": "text/html;charset=UTF-8", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache", "Content-Security-Policy": csp } });
             }
             
             // --- R2 Storage Handlers ---
 
             if (path === "/api/status") { 
                 const adminObj = await env.NAV_R2.get("admin_hash");
-                return new Response(JSON.stringify({ setup: !!adminObj }), { headers: cors }); 
+                return new Response(JSON.stringify({ setup: !!adminObj }), { headers: secHeaders }); 
             }
 
             if (path === "/api/meta") {
-                const targetUrl = url.searchParams.get("url"); if (!targetUrl) return new Response("Missing URL", { status: 400 });
-                if (!isSafeTarget(targetUrl)) return new Response(JSON.stringify({ error: "URL not allowed" }), { status: 400, headers: cors });
+                // 仅登录用户可用（添加/编辑链接时由前端调用）：避免被当作公开抓取代理滥用
+                if (!(await checkAuth(request, env))) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: secHeaders });
+                const ip = request.headers.get("CF-Connecting-IP") || "";
+                const rl = await bumpRate(env, 'meta_' + ip, 30, 10 * 60 * 1000);
+                if (rl.blocked) return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: secHeaders });
+                const targetUrl = url.searchParams.get("url"); if (!targetUrl) return new Response("Missing URL", { status: 400, headers: secHeaders });
+                if (!isSafeTarget(targetUrl)) return new Response(JSON.stringify({ error: "URL not allowed" }), { status: 400, headers: secHeaders });
+                const empty = () => new Response(JSON.stringify({ title: "", description: "", icon: "" }), { headers: secHeaders });
+                let response;
                 try {
-                    const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 3000);
-                    const response = await fetch(targetUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; NexusBot/11.0)' }, redirect: 'follow', signal: controller.signal });
-                    clearTimeout(timeoutId);
-
-                    const state = { title: null, description: null, image: null, icon: null, inTitle: false };
-                    await new HTMLRewriter().on("title", new MetaHandler(state)).on("meta", new MetaHandler(state)).on("link", new MetaHandler(state)).transform(response).text();
-
-                    // 优先用 <link rel="icon"> 作为图标（比 og:image 更适合小尺寸），相对路径解析为绝对地址
-                    let icon = (state.icon || state.image || "").trim();
-                    if (icon && !/^https?:/i.test(icon)) { try { icon = new URL(icon, targetUrl).href; } catch { icon = ""; } }
-                    return new Response(JSON.stringify({ title: state.title ? state.title.trim() : "", description: state.description ? state.description.trim() : "", icon }), { headers: cors });
-                } catch (e) { return new Response(JSON.stringify({ error: e.message }), { status: 502, headers: cors }); }
+                    response = await safeFetch(targetUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; NexusBot/12.0)' } });
+                } catch (e) {
+                    const known = e && (e.message === 'url_not_allowed' || e.message === 'too_many_redirects');
+                    return new Response(JSON.stringify({ error: known ? e.message : "fetch_failed" }), { status: known ? 400 : 502, headers: secHeaders });
+                }
+                // 只解析 HTML；非 HTML（图片 / 压缩包 / JSON 等）直接返回空元数据
+                const ct = (response.headers.get('content-type') || '').toLowerCase();
+                if (!ct.includes('text/html') && !ct.includes('application/xhtml+xml')) return empty();
+                const cl = Number(response.headers.get('content-length') || 0);
+                if (cl > 1024 * 1024) return empty();
+                const state = { title: null, description: null, image: null, icon: null, inTitle: false };
+                try {
+                    await new HTMLRewriter().on("title", new MetaHandler(state)).on("meta", new MetaHandler(state)).on("link", new MetaHandler(state)).transform(limitedBody(response, 512 * 1024)).text();
+                } catch (e) { /* 截断 / 解析异常：返回已采集到的部分元数据 */ }
+                // 优先用 <link rel="icon"> 作为图标（比 og:image 更适合小尺寸），相对路径解析为绝对地址
+                let icon = (state.icon || state.image || "").trim();
+                if (icon && !/^https?:/i.test(icon)) { try { icon = new URL(icon, targetUrl).href; } catch { icon = ""; } }
+                return new Response(JSON.stringify({ title: state.title ? state.title.trim() : "", description: state.description ? state.description.trim() : "", icon }), { headers: secHeaders });
             }
             
             if (path === "/api/data") {
@@ -1669,65 +1828,83 @@ export default {
                         const { memo, ...publicSettings } = settings;
                         settings = publicSettings;
                     }
-                    return new Response(JSON.stringify({ data, settings }), { headers: cors });
+                    return new Response(JSON.stringify({ data, settings }), { headers: secHeaders });
                 }
                 if (request.method === "POST") {
-                    if (!(await checkAuth(request, env))) return new Response("Unauthorized", { status: 401, headers: cors });
+                    if (!(await checkAuth(request, env))) return new Response("Unauthorized", { status: 401, headers: secHeaders });
                     const raw = await request.text();
-                    if (raw.length > 4 * 1024 * 1024) return new Response("Payload Too Large", { status: 413, headers: cors });
+                    if (raw.length > 4 * 1024 * 1024) return new Response("Payload Too Large", { status: 413, headers: secHeaders });
                     let body;
-                    try { body = JSON.parse(raw); } catch { return new Response("Bad Request", { status: 400, headers: cors }); }
+                    try { body = JSON.parse(raw); } catch { return new Response("Bad Request", { status: 400, headers: secHeaders }); }
                     if (body && Array.isArray(body.groups)) await env.NAV_R2.put("nav_data", JSON.stringify(body.groups));
                     if (body && body.settings) await env.NAV_R2.put("nav_settings", JSON.stringify(body.settings));
-                    return new Response("Saved", { headers: cors });
+                    return new Response("Saved", { headers: secHeaders });
                 }
             }
             
             if (path === "/api/setup" && request.method === "POST") {
                 const existing = await env.NAV_R2.get("admin_hash");
-                if (existing) return new Response("Forbidden", { status: 403, headers: cors });
+                if (existing) return new Response("Forbidden", { status: 403, headers: secHeaders });
 
                 const ip = request.headers.get("CF-Connecting-IP") || "";
                 const gate = await checkLoginThrottle(env, ip);
-                if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts" }), { status: 429, headers: cors });
+                if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts" }), { status: 429, headers: secHeaders });
 
-                const body = await request.json();
-                if (!body || !body.username || !body.password) return new Response("Bad Request", { status: 400, headers: cors });
+                let body;
+                try { body = await request.json(); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
+                if (!body || typeof body.username !== 'string' || !body.username.trim() || typeof body.password !== 'string') {
+                    return new Response(JSON.stringify({ message: '用户名和密码不能为空' }), { status: 400, headers: secHeaders });
+                }
+                if (body.password.length < 8) {
+                    return new Response(JSON.stringify({ message: '密码至少需要 8 位' }), { status: 400, headers: secHeaders });
+                }
 
                 const ts = await resolveTurnstile(env);
                 const verdict = await adjudicateTurnstile(body.cfToken, ts, ip, body.cfError);
-                if (!verdict.pass) { await recordLoginFail(env, ip); return new Response(JSON.stringify({ error: 'turnstile_failed', codes: verdict.codes, message: tsFailMessage(verdict.codes) }), { status: 403, headers: cors }); }
+                if (!verdict.pass) { await recordLoginFail(env, ip); return new Response(JSON.stringify({ error: 'turnstile_failed', codes: verdict.codes, message: tsFailMessage(verdict.codes) }), { status: 403, headers: secHeaders }); }
 
-                const salt = randomHex(16);
-                const creds = { username: body.username, salt, password: await hashText(salt + body.password) };
+                const creds = await makeCreds(body.username.trim(), body.password);
                 await env.NAV_R2.put("admin_hash", JSON.stringify(creds));
+                // 写后回读：并发初始化时只有最后写入者的凭据生效，其余请求返回 409，避免「以为自己初始化成功」
+                const check = await env.NAV_R2.get("admin_hash");
+                let saved = null;
+                try { saved = check ? await check.json() : null; } catch { saved = null; }
+                if (!saved || saved.salt !== creds.salt) {
+                    return new Response(JSON.stringify({ message: '初始化冲突，请刷新后重试' }), { status: 409, headers: secHeaders });
+                }
                 const token = await createSession(env, creds.username);
-                return new Response(JSON.stringify({ token, warning: verdict.warning }), { headers: cors });
+                return new Response(JSON.stringify({ token, warning: verdict.warning }), { headers: secHeaders });
             }
 
             if (path === "/api/login" && request.method === "POST") {
                 const ip = request.headers.get("CF-Connecting-IP") || "";
                 const gate = await checkLoginThrottle(env, ip);
-                if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts", retryAfter: gate.retryAfter }), { status: 429, headers: cors });
-                const body = await request.json();
+                if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts", retryAfter: gate.retryAfter }), { status: 429, headers: secHeaders });
+                let body;
+                try { body = await request.json(); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
 
                 const ts = await resolveTurnstile(env);
                 const verdict = await adjudicateTurnstile(body?.cfToken, ts, ip, body?.cfError);
-                if (!verdict.pass) { await recordLoginFail(env, ip); return new Response(JSON.stringify({ error: 'turnstile_failed', codes: verdict.codes, message: tsFailMessage(verdict.codes) }), { status: 403, headers: cors }); }
+                if (!verdict.pass) { await recordLoginFail(env, ip); return new Response(JSON.stringify({ error: 'turnstile_failed', codes: verdict.codes, message: tsFailMessage(verdict.codes) }), { status: 403, headers: secHeaders }); }
 
                 const stored = await verifyCreds(env, body?.username, body?.password);
                 if (stored) {
                     await clearLoginFails(env, ip);
+                    // 旧格式（无盐 / 单轮 SHA-256）登录成功后透明升级为 PBKDF2
+                    if (stored.needsUpgrade) {
+                        try { await env.NAV_R2.put("admin_hash", JSON.stringify(await makeCreds(stored.username, body.password))); } catch (e) { /* 升级失败不影响本次登录 */ }
+                    }
                     const token = await createSession(env, stored.username);
-                    return new Response(JSON.stringify({ token, warning: verdict.warning }), { headers: cors });
+                    await pruneExpired(env);
+                    return new Response(JSON.stringify({ token, warning: verdict.warning }), { headers: secHeaders });
                 }
                 await recordLoginFail(env, ip);
-                return new Response("Unauthorized", { status: 401, headers: cors });
+                return new Response("Unauthorized", { status: 401, headers: secHeaders });
             }
 
             // 🟢 Turnstile 密钥配置（需登录）。字段不传=不修改，显式传空串=清空
             if (path === "/api/settings/turnstile") {
-                if (!(await checkAuth(request, env))) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: cors });
+                if (!(await checkAuth(request, env))) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: secHeaders });
                 if (request.method === "GET") {
                     const s = await getSysSettings(env);
                     const off = await isTurnstileForceOff(env);
@@ -1738,23 +1915,23 @@ export default {
                         mode: s.turnstileMode === 'lenient' ? 'lenient' : 'strict',
                         source: ts.source, enabled: ts.enabled, emergencyOff: off,
                         envFallback: { siteKeySet: Boolean(env.TURNSTILE_SITE_KEY), secretKeySet: Boolean(env.TURNSTILE_SECRET_KEY) },
-                    }), { headers: cors });
+                    }), { headers: secHeaders });
                 }
                 if (request.method === "POST") {
                     let body;
-                    try { body = JSON.parse(await request.text()); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: cors }); }
+                    try { body = JSON.parse(await request.text()); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
                     const s = await getSysSettings(env);
                     if (typeof body.siteKey === 'string') s.turnstileSiteKey = body.siteKey.trim();
                     if (typeof body.secretKey === 'string') s.turnstileSecretKey = body.secretKey.trim();
                     if (body.mode === 'strict' || body.mode === 'lenient') s.turnstileMode = body.mode;
                     if (s.turnstileSiteKey && s.turnstileSecretKey && s.turnstileSiteKey === s.turnstileSecretKey) {
-                        return new Response(JSON.stringify({ message: 'Site Key 与 Secret Key 不能相同（很可能填反了）' }), { status: 400, headers: cors });
+                        return new Response(JSON.stringify({ message: 'Site Key 与 Secret Key 不能相同（很可能填反了）' }), { status: 400, headers: secHeaders });
                     }
                     if (Boolean(s.turnstileSiteKey) !== Boolean(s.turnstileSecretKey)) {
-                        return new Response(JSON.stringify({ message: 'Site Key 与 Secret Key 必须成对配置，或同时清空' }), { status: 400, headers: cors });
+                        return new Response(JSON.stringify({ message: 'Site Key 与 Secret Key 必须成对配置，或同时清空' }), { status: 400, headers: secHeaders });
                     }
                     await putSysSettings(env, s);
-                    return new Response(JSON.stringify({ ok: true }), { headers: cors });
+                    return new Response(JSON.stringify({ ok: true }), { headers: secHeaders });
                 }
             }
 
@@ -1767,14 +1944,14 @@ export default {
                 return new Response(JSON.stringify({
                     enabled: ts.enabled, siteKey: ts.enabled ? ts.siteKey : '',
                     mode: ts.mode, source: ts.source,
-                }), { headers: cors });
+                }), { headers: secHeaders });
             }
 
             // 🟢 Turnstile 自检（无需登录，专供「正因为配错而登不进去」时使用），按 IP 限流
             if (path === "/api/turnstile/diagnose" && request.method === "GET") {
                 const ip = request.headers.get("CF-Connecting-IP") || "";
                 const rl = await bumpRate(env, 'diag_' + ip, 10, 15 * 60 * 1000);
-                if (rl.blocked) return new Response(JSON.stringify({ error: 'rate_limited', message: '检测过于频繁，请 15 分钟后再试' }), { status: 429, headers: cors });
+                if (rl.blocked) return new Response(JSON.stringify({ error: 'rate_limited', message: '检测过于频繁，请 15 分钟后再试' }), { status: 429, headers: secHeaders });
                 const s = await getSysSettings(env);
                 const ts = await resolveTurnstile(env);
                 let conclusion = 'not-configured', codes = [], advice = '';
@@ -1799,17 +1976,17 @@ export default {
                     source: ts.source, mode: ts.mode, enabled: ts.enabled,
                     siteKeyMasked: maskKey(s.turnstileSiteKey || env.TURNSTILE_SITE_KEY),
                     secretKeySet: Boolean(ts.secretKey), emergencyOff: ts.source === 'emergency-off',
-                }), { headers: cors });
+                }), { headers: secHeaders });
             }
 
             if (path === "/api/logout" && request.method === "POST") {
                 await revokeSession(env, request.headers.get("Authorization"));
-                return new Response("OK", { headers: cors });
+                return new Response("OK", { headers: secHeaders });
             }
 
-            if (path === "/api/check") { return (await checkAuth(request, env)) ? new Response("OK", { headers: cors }) : new Response("Unauthorized", { status: 401, headers: cors }); }
+            if (path === "/api/check") { return (await checkAuth(request, env)) ? new Response("OK", { headers: secHeaders }) : new Response("Unauthorized", { status: 401, headers: secHeaders }); }
 
-        } catch (e) { return new Response("Error: " + e.message, { status: 500, headers: cors }); }
+        } catch (e) { console.error('[worker] unhandled error:', (e && e.stack) || e); return new Response("Internal Server Error", { status: 500, headers: secHeaders }); }
         return new Response("Not Found", { status: 404 });
     }
 };
@@ -1819,10 +1996,14 @@ async function checkAuth(req, env) {
     if (!h || !h.startsWith("Bearer ")) return false;
     const raw = h.slice(7);
     if (!/^[a-f0-9]{64}$/.test(raw)) return false;
-    const obj = await env.NAV_R2.get("session_" + raw);
+    const obj = await env.NAV_R2.get(await sessionKey(raw));
     if (!obj) return false;
     try {
         const s = await obj.json();
         return !!(s && s.exp && s.exp > Date.now());
     } catch { return false; }
 }
+
+// 供 scripts/selftest.mjs 直接测试的纯函数（不影响 Worker 的 default export）。
+// 注意：Workers 运行时要求具名导出必须是函数或 ExportedHandler，不能导出字符串等常量（否则启动报错）。
+export { isSafeTarget, safeFetch, limitedBody, verifyCreds, makeCreds, pbkdf2Hash, hashText, safeEqual, createSession, revokeSession, pruneExpired, checkLoginThrottle, recordLoginFail, bumpRate, verifyTurnstile, adjudicateTurnstile, resolveTurnstile, checkAuth, tsFailMessage };

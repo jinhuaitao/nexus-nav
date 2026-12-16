@@ -1,6 +1,6 @@
 {
   "name": "nexus-nav",
-  "version": "22.9.0",
+  "version": "22.9.2",
   "private": true,
   "type": "module",
   "description": "Nexus 智能导航 · Cloudflare Worker + R2",
@@ -8,6 +8,7 @@
     "deploy": "node scripts/ensure-r2.mjs && wrangler deploy",
     "dev": "wrangler dev",
     "ensure-r2": "node scripts/ensure-r2.mjs",
+    "test": "node scripts/selftest.mjs",
     "check": "wrangler deploy --dry-run --outdir=.wrangler/dry-run"
   },
   "devDependencies": {
