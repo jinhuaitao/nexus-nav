@@ -229,6 +229,7 @@ v22.9.2 追加：
 | 搜索框防自动填充 | 搜索框不会被浏览器 / 密码管理器灌值（v22.7 修复「刷新后账号被填进搜索框」，见第十一节） |
 | 口令与会话 | PBKDF2-HMAC-SHA256 口令哈希（旧格式登录时自动升级）；会话令牌只以哈希形式存 R2（v22.9.2） |
 | 安全响应头 | 随机 nonce 的 CSP + Alpine/Sortable/FontAwesome 的 SRI + 无通配 CORS（v22.9.2，见第十三节） |
+| 设置分类 | 「系统设置」按 **外观 / 搜索 / 安全 / 数据** 四类分页，底部「恢复默认 / 保存更改」固定可见（v22.10，见第十四节） |
 | 自测脚本 | `npm test`（`scripts/selftest.mjs`，31 项断言，零依赖） |
 
 ---
@@ -478,4 +479,25 @@ npm test        # 等价于 node scripts/selftest.mjs
 ```
 
 零依赖、无需网络，覆盖：SSRF 过滤（含 `[::ffff:127.0.0.1]` 等绕过写法）、PBKDF2 与旧格式升级、会话哈希存储 / 过期 / 吊销 / 清理、`/api/setup` 与 `/api/login` 限流、Turnstile 严格 / 宽松 / 降级判定、匿名访问数据过滤、`/api/meta` 鉴权与重定向拦截、CSP/nonce/SRI/无 CORS、登录弹窗不变量与版本一致性，共 31 项断言。
+
+---
+
+## 十四、设置面板分类（v22.10）
+
+设置弹窗从「一列长表单」改为**顶部分段标签 + 可滚动内容区 + 固定底部操作栏**（`max-w-2xl`），四个分类：
+
+| 分类 | 包含内容 | 图标 |
+| --- | --- | --- |
+| 外观 | 背景源（Bing / 自定义 URL）、视觉 & 布局（布局宽度、顶部栏透明度、图标大小、背景模糊、图标透明度、卡片浓度、浅色模式保留壁纸） | `fa-palette` |
+| 搜索 | 默认搜索引擎（与顶部快捷标签同一项设置）、自定义搜索引擎地址 | `fa-magnifying-glass` |
+| 安全 | 人机验证（Turnstile）Site Key / Secret Key、容错模式、保存 / 自检 / 清空；标签右侧带状态圆点（绿=已启用、黄=配置不完整、灰=未配置 / 已应急关闭） | `fa-shield-halved` |
+| 数据 | 导入 Chrome/Edge 书签、备份、恢复；顶部附「备份为明文 JSON，含私有链接与便签」的风险提示 | `fa-database` |
+
+实现要点：
+
+- 分类状态由 `app()` 中的 `settingsTab`（默认 `'appearance'`，每次 `openSettings()` 复位）与静态列表 `settingsTabs` 驱动；内容面板用 `x-show="settingsTab === '…'"` 切换。
+- **不变量仍然成立**：整个设置面板依旧是 `<template x-if="modals.settings">` 按需渲染，不打开时 DOM 里不存在任何密码框；Secret Key 输入框保留 `autocomplete="new-password"`。改动这两点会复现 README 第十一节的「账号被填进搜索框」问题。
+- 弹窗结构为 `flex flex-col overflow-hidden`，内容区 `flex-1 min-h-0 overflow-y-auto`，长内容只滚动内容区，标题栏与底部按钮始终可见；移动端（390px）四个标签仍可单行排布。
+- 在「搜索」分类里切换默认引擎只改 `settings.engine`，点击「保存更改」后随 `saveSettings()` 落库；顶部快捷标签的 `setEngine()` 行为不变。
+- `npm test` 的 31 项断言全部通过（含登录弹窗 `x-if`、无内联事件处理器、版本号对齐等）。
 

@@ -1,5 +1,15 @@
 /**
- * Cloudflare Worker Navigation Site v22.9.2 (Security Hardening Edition)
+ * Cloudflare Worker Navigation Site v22.10.0 (Categorized Settings Edition)
+ *
+ * Changelog (v22.10 Categorized Settings Edition):
+ * - [UI]  系统设置面板改为分类布局：顶部分段标签切换「外观 / 搜索 / 安全 / 数据」四个分类，
+ *         面板加宽为 max-w-2xl，标题栏 + 可滚动内容区 + 固定底部操作栏（恢复默认 / 保存更改）。
+ *         外观 = 背景源 + 视觉&布局；搜索 = 默认搜索引擎 + 自定义搜索引擎；
+ *         安全 = 人机验证（标签带状态圆点：绿=已启用 / 黄=配置不完整 / 灰=未配置）；
+ *         数据 = 导入书签 / 备份 / 恢复（附明文备份风险提示）。
+ *         设置面板仍保持 <template x-if="modals.settings"> 按需渲染，
+ *         Secret Key 仍保留 autocomplete="new-password"（不破坏 v22.7 的防自动填充不变量）。
+ * - [FEAT] 设置面板「搜索」分类内可直接切换默认搜索引擎，与顶部快捷标签同步。
  *
  * Changelog (v22.9.2 Security Hardening Edition):
  * - [SEC] 口令哈希升级为 PBKDF2-HMAC-SHA256（100,000 次迭代 + 16 字节随机盐），
@@ -168,7 +178,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.9.2";
+const APP_VERSION = "22.10.0";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -576,13 +586,35 @@ const HTML_TEMPLATE = (context) => `
     <!-- 🟢 同样按需渲染：设置面板里有一个密码输入框（Turnstile Secret Key）。
          只要它常驻 DOM，浏览器就会在每次刷新时扫到密码框、进而去找「用户名输入框」，
          最后还是把账号灌进顶部搜索框。这里没有 $refs、没有外部组件要挂载，整块 x-if 零副作用。 -->
+    <!-- 🟢 设置面板按「外观 / 搜索 / 安全 / 数据」分类（v22.10）
+         顶部分类标签只切换 settingsTab，内容区用 x-show 显示对应面板。
+         整个设置面板仍必须保持 <template x-if="modals.settings"> 按需渲染（不能退回 x-show）：
+         「安全」分类里有 Secret Key 密码框，常驻 DOM 会再次触发浏览器自动填充。 -->
     <template x-if="modals.settings">
     <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="modals.settings = false">
-        <div class="glass-panel p-6 rounded-2xl w-full max-w-md max-h-[85vh] overflow-y-auto" style="background: var(--modal-bg)">
-            <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)">系统设置</h3>
-            <div class="space-y-6">
-                <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
-                    <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">背景源</label>
+        <div class="glass-panel rounded-2xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden" style="background: var(--modal-bg)">
+            <div class="flex items-start justify-between gap-4 px-5 sm:px-6 pt-5 pb-4 border-b shrink-0" style="border-color: var(--glass-border)">
+                <div class="min-w-0">
+                    <h3 class="text-lg font-bold" style="color: var(--text-primary)">系统设置</h3>
+                    <p class="text-[11px] mt-0.5" style="color: var(--text-secondary)">按分类管理外观、搜索、安全与数据</p>
+                </div>
+                <button type="button" @click="modals.settings = false" aria-label="关闭设置" title="关闭 (Esc)" class="w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition hover:bg-gray-500/10" style="color: var(--text-secondary)"><i class="fa-solid fa-xmark text-sm"></i></button>
+            </div>
+            <div class="px-5 sm:px-6 pt-4 shrink-0">
+                <div role="tablist" aria-label="设置分类" class="flex gap-1 p-1 rounded-xl bg-gray-500/10 border" style="border-color: var(--glass-border)">
+                    <template x-for="t in settingsTabs" :key="t.id">
+                        <button type="button" role="tab" :aria-selected="settingsTab === t.id" @click="settingsTab = t.id" class="flex-1 flex items-center justify-center gap-1.5 sm:gap-2 py-2 rounded-lg text-xs font-bold transition" :class="settingsTab === t.id ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/25' : 'hover:bg-gray-500/10'" :style="settingsTab === t.id ? '' : 'color: var(--text-secondary)'">
+                            <i :class="t.icon"></i><span x-text="t.label"></span>
+                            <span x-show="t.id === 'security'" class="w-1.5 h-1.5 rounded-full" :class="ts.enabled ? 'bg-emerald-400' : ((ts.siteKeySet || ts.secretKeySet) ? 'bg-amber-400' : 'bg-gray-400/40')"></span>
+                        </button>
+                    </template>
+                </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 py-5">
+                <!-- 外观：背景源 + 视觉 & 布局 -->
+                <div x-show="settingsTab === 'appearance'" class="space-y-4">
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">背景源</label>
                     <div class="flex gap-2 mb-3">
                         <button @click="settings.bgType = 'bing'" class="flex-1 py-2 rounded-lg text-xs font-medium transition border" :class="settings.bgType === 'bing' ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-gray-500/20 hover:bg-gray-500/10'" style="color: var(--text-secondary)">Bing Image</button>
                         <button @click="settings.bgType = 'custom'" class="flex-1 py-2 rounded-lg text-xs font-medium transition border" :class="settings.bgType === 'custom' ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-gray-500/20 hover:bg-gray-500/10'" style="color: var(--text-secondary)">Custom URL</button>
@@ -608,12 +640,29 @@ const HTML_TEMPLATE = (context) => `
                         <div class="flex items-center justify-between"><span class="text-xs" style="color: var(--text-secondary)">浅色模式保留壁纸</span><div class="relative inline-block w-9 h-5 align-middle select-none transition duration-200 ease-in"><input type="checkbox" id="bg-toggle" x-model="settings.showBgInLight" class="absolute block w-5 h-5 rounded-full bg-white border-4 appearance-none cursor-pointer transition-all duration-300" :class="settings.showBgInLight ? 'right-0 border-indigo-500' : 'right-4 border-gray-300'"/><label for="bg-toggle" class="block overflow-hidden h-5 rounded-full cursor-pointer transition-colors" :class="settings.showBgInLight ? 'bg-indigo-500' : 'bg-gray-300'"></label></div></div>
                     </div>
                 </div>
-                <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
-                    <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">自定义搜索引擎</label>
+                </div>
+                <!-- 搜索：默认引擎 + 自定义搜索引擎 -->
+                <div x-show="settingsTab === 'search'" class="space-y-4">
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">默认搜索引擎</label>
+                        <div class="flex flex-wrap gap-2">
+                            <template x-for="eng in engines" :key="eng.val">
+                                <button type="button" @click="settings.engine = eng.val" class="px-3 py-2 rounded-lg text-xs font-medium transition border flex items-center gap-1.5" :class="settings.engine === eng.val ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-gray-500/20 hover:bg-gray-500/10'" :style="settings.engine === eng.val ? '' : 'color: var(--text-secondary)'">
+                                    <i :class="eng.icon"></i><span x-text="eng.name"></span>
+                                </button>
+                            </template>
+                        </div>
+                        <p class="text-[10px] leading-relaxed mt-2" style="color: var(--text-secondary)">与顶部搜索栏的快捷标签是同一项设置；在设置面板里的改动会在点击「保存更改」后保存。</p>
+                    </div>
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">自定义搜索引擎</label>
                     <input type="text" x-model="settings.customSearchUrl" autocomplete="off" spellcheck="false" placeholder="https://www.example.com/search?q=" class="search-input w-full p-2.5 rounded-lg text-xs mb-2">
                     <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">填写搜索地址前缀，关键词会自动拼接在末尾。在顶部搜索栏选择「自定义」引擎后生效。</p>
                 </div>
-                <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                </div>
+                <!-- 安全：人机验证 (Turnstile) -->
+                <div x-show="settingsTab === 'security'" class="space-y-4">
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
                     <div class="flex items-center justify-between mb-3">
                         <label class="text-xs font-bold uppercase tracking-wider opacity-50" style="color: var(--text-secondary)">人机验证 (Turnstile)</label>
                         <span class="text-[10px] px-2 py-0.5 rounded-full border" :class="ts.badgeClass" x-text="ts.badgeText"></span>
@@ -646,12 +695,25 @@ const HTML_TEMPLATE = (context) => `
                         <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">密钥保存在 R2 的 <code>sys_settings</code>（<b>未加密</b>）；如更看重静态加密，可改用环境变量 <code>TURNSTILE_SITE_KEY</code> / <code>TURNSTILE_SECRET_KEY</code>。<b>保存后立即生效</b>（登录弹窗每次打开都会实时拉取配置，无需刷新页面）。若配错导致登不进去，可在控制台给 R2 加对象 <code>sys_turnstile_off = 1</code> 应急关闭。</p>
                     </div>
                 </div>
-                <div class="flex flex-col gap-3">
+                </div>
+                <!-- 数据：导入 / 备份 / 恢复 -->
+                <div x-show="settingsTab === 'data'" class="space-y-4">
+                    <div class="p-4 rounded-xl bg-amber-500/5 border border-amber-500/20">
+                        <p class="text-[11px] leading-relaxed" style="color: var(--text-secondary)"><i class="fa-solid fa-triangle-exclamation text-amber-500 mr-1"></i>备份文件是明文 JSON，包含<b>私有链接与便签</b>，请勿公开分享；「恢复」会用备份覆盖当前的链接与设置，建议先备份当前数据。</p>
+                    </div>
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">导入 / 备份 / 恢复</label>
+                    <div class="flex flex-col gap-3">
                      <label class="w-full py-3 rounded-xl bg-orange-500/10 hover:bg-orange-500/20 text-orange-500 text-xs font-bold text-center cursor-pointer transition border border-orange-500/20"><i class="fa-brands fa-chrome mr-1"></i> 导入 Chrome/Edge 书签<input type="file" class="hidden" accept=".html" @change="importBookmarks($event)"></label>
                     <div class="flex gap-3"><button @click="exportData()" class="flex-1 py-3 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 text-xs font-bold transition border border-blue-500/20"><i class="fa-solid fa-download mr-1"></i> 备份</button><label class="flex-1 py-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 text-xs font-bold text-center cursor-pointer transition border border-emerald-500/20"><i class="fa-solid fa-upload mr-1"></i> 恢复<input type="file" class="hidden" accept=".json" @change="importData($event)"></label></div>
+                    </div>
+                    </div>
                 </div>
             </div>
-            <div class="flex gap-3 mt-6"><button @click="resetSettings()" class="px-5 py-3.5 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 text-sm font-bold transition" style="color: var(--text-secondary)">恢复默认</button><button @click="saveSettings(); modals.settings=false" class="flex-1 py-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20 transition">保存更改</button></div>
+            <div class="flex gap-3 px-5 sm:px-6 py-4 border-t shrink-0" style="border-color: var(--glass-border)">
+                <button @click="resetSettings()" class="px-5 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 text-sm font-bold transition" style="color: var(--text-secondary)">恢复默认</button>
+                <button @click="saveSettings(); modals.settings=false" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20 transition">保存更改</button>
+            </div>
         </div>
     </div>
     </template>
@@ -680,6 +742,14 @@ const HTML_TEMPLATE = (context) => `
                 token: localStorage.getItem('nexus_token'),
                 status: { loading: true, saving: false, submitting: false, pending: false, fetchingMeta: false },
                 modals: { login: false, link: false, group: false, settings: false, memo: false },
+                // 🟢 设置面板分类（v22.10）：外观 / 搜索 / 安全 / 数据
+                settingsTab: 'appearance',
+                settingsTabs: [
+                    { id: 'appearance', label: '外观', icon: 'fa-solid fa-palette' },
+                    { id: 'search', label: '搜索', icon: 'fa-solid fa-magnifying-glass' },
+                    { id: 'security', label: '安全', icon: 'fa-solid fa-shield-halved' },
+                    { id: 'data', label: '数据', icon: 'fa-solid fa-database' },
+                ],
                 menu: { show: false, x: 0, y: 0, targetLink: null, targetGroupId: null },
                 toast: { show: false, msg: '', type: 'success' },
                 toastTimer: null,
@@ -1254,7 +1324,7 @@ const HTML_TEMPLATE = (context) => `
                 dismissTsWarning() { this.tsWarning = ''; try { sessionStorage.removeItem('nexus_ts_warning'); } catch (e) {} },
 
                 // 🟢 Turnstile：设置页配置
-                openSettings() { this.modals.settings = true; this.loadTurnstile(); },
+                openSettings() { this.settingsTab = 'appearance'; this.modals.settings = true; this.loadTurnstile(); },
                 computeTsBadge() {
                     if (this.ts.emergencyOff) { this.ts.badgeText = '已应急关闭'; this.ts.badgeClass = 'border-red-500/30 text-red-400'; return; }
                     if (this.ts.enabled) { this.ts.badgeText = this.ts.source === 'env' ? '已启用（环境变量）' : '已启用'; this.ts.badgeClass = 'border-emerald-500/30 text-emerald-400'; return; }
