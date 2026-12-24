@@ -16,6 +16,7 @@
  * 11. 数据接口健壮性：损坏 JSON 容错、非法结构 400、字节级 4MB 限制
  * 12. JSON 请求体校验（null / 数组 / 非法 JSON）与 SSRF 规则补充
  * 13. 弹窗无障碍属性与版本一致性
+ * 14. 设置面板事务回滚（快照 / 确认 / 回滚 / 提交）与全局快捷键守卫、IME 组合保护
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -646,6 +647,101 @@ await test('搜索框守护：用户输入前 / 后都能回滚自动填充，�
     globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
     globalThis.setInterval = prev.setInterval; globalThis.setTimeout = prev.setTimeout;
   }
+});
+
+// ---------- 14. 设置事务与快捷键 ----------
+section('14. 设置事务回滚与全局快捷键守卫');
+async function withPageEnv(fn) {
+  const prev = {
+    window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage,
+    setInterval: globalThis.setInterval, setTimeout: globalThis.setTimeout,
+  };
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  const doc = { addEventListener() {}, activeElement: null, visibilityState: 'visible', documentElement: { style: { setProperty() {} } } };
+  globalThis.document = doc;
+  globalThis.setInterval = () => 0;
+  globalThis.setTimeout = () => 0;
+  try {
+    const app = await loadPageApp();
+    app.loadTurnstile = () => {};
+    await fn(app, doc);
+  } finally {
+    globalThis.window = prev.window; globalThis.document = prev.document;
+    globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
+    globalThis.setInterval = prev.setInterval; globalThis.setTimeout = prev.setTimeout;
+  }
+}
+await test('设置面板：打开时快照，未保存关闭先确认，放弃后回滚且不影响 memo', async () => {
+  await withPageEnv(async (app) => {
+    app.settings.engine = 'google'; app.settings.memo = 'keep me';
+    app.openSettings();
+    assert.equal(app.settingsDirty, false);
+    app.settings.engine = 'bing'; app.settings.customSearchUrl = 'https://s/';
+    assert.equal(app.settingsDirty, true);
+    app.closeSettings();
+    assert.equal(app.modals.settings, true, '有未保存改动时应先弹确认');
+    assert.equal(app.confirmBox.show, true);
+    app.doConfirm();
+    assert.equal(app.modals.settings, false);
+    assert.equal(app.settings.engine, 'google');
+    assert.equal(app.settings.customSearchUrl, '');
+    assert.equal(app.settings.memo, 'keep me', 'memo 不在设置面板快照范围内');
+    assert.equal(app.settingsDirty, false);
+    // 无改动时直接关闭，不弹确认
+    app.openSettings();
+    app.closeSettings();
+    assert.equal(app.modals.settings, false);
+    assert.equal(app.confirmBox.show, false);
+  });
+});
+await test('设置面板：保存更改提交改动且不再回滚', async () => {
+  await withPageEnv(async (app) => {
+    let saved = 0; app.saveSettings = async () => { saved++; return true; };
+    app.openSettings(); app.settings.engine = 'bing';
+    await app.saveSettingsAndClose();
+    assert.equal(saved, 1);
+    assert.equal(app.modals.settings, false);
+    assert.equal(app.settings.engine, 'bing');
+    assert.equal(app.settingsBackup, null);
+  });
+});
+await test('快捷键：Ctrl/⌘+K 聚焦搜索；弹窗打开时屏蔽全局快捷键；Esc 只关最上层', async () => {
+  await withPageEnv(async (app, doc) => {
+    let focused = 0; app.$refs = { searchInput: { focus() { focused++; } } };
+    doc.activeElement = { tagName: 'BODY' };
+    app.handleKeydown({ key: 'k', ctrlKey: true, preventDefault() {} });
+    assert.equal(focused, 1);
+    app.handleKeydown({ key: 'k', metaKey: true, preventDefault() {} });
+    assert.equal(focused, 2);
+    // 弹窗打开：/ 不再把焦点送到遮罩后面的搜索框，Shift+N 也不叠加便签
+    app.modals.settings = true;
+    app.handleKeydown({ key: '/', preventDefault() {} });
+    assert.equal(focused, 2);
+    app.isLoggedIn = true;
+    app.handleKeydown({ key: 'N', shiftKey: true });
+    assert.equal(app.modals.memo, false);
+    // Esc 只关最上层：确认框优先于设置面板
+    app.confirmBox.show = true;
+    app.handleKeydown({ key: 'Escape' });
+    assert.equal(app.confirmBox.show, false);
+    assert.equal(app.modals.settings, true, 'Esc 不应一次关掉所有弹窗');
+    app.handleKeydown({ key: 'Escape' });
+    assert.equal(app.modals.settings, false);
+    // 初始化管理员流程不可被 Esc 关闭
+    app.needsSetup = true; app.modals.login = true;
+    app.handleKeydown({ key: 'Escape' });
+    assert.equal(app.modals.login, true);
+  });
+});
+await test('静态不变量：设置面板接入事务方法，搜索 / 分组输入有输入法组合保护', () => {
+  assert.ok(workerSrc.includes('@click="closeSettings()"'));
+  assert.ok(workerSrc.includes('@click="saveSettingsAndClose()"'));
+  assert.ok(workerSrc.includes('x-show="settingsDirty"'));
+  assert.ok(workerSrc.includes('get settingsDirty()'));
+  assert.ok(workerSrc.includes('@keydown.enter="!($event.isComposing || $event.keyCode === 229) && doSearch()"'));
+  assert.ok(workerSrc.includes('@keydown.enter="!($event.isComposing || $event.keyCode === 229) && saveGroup()"'));
 });
 
 // ---------- 汇总 ----------

@@ -5,10 +5,10 @@
 **部署在 Cloudflare Worker 上的个人导航站**  
 分组书签 · 即时搜索 · 快速便签 · 玻璃拟态外观 · 安全加固
 
-[![Version](https://img.shields.io/badge/version-22.11.3-6366f1?style=flat-square)](package.json)
+[![Version](https://img.shields.io/badge/version-22.12.0-6366f1?style=flat-square)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Storage](https://img.shields.io/badge/storage-R2%20Bucket-0ea5e9?style=flat-square)](https://developers.cloudflare.com/r2/)
-[![Tests](https://img.shields.io/badge/tests-49%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
+[![Tests](https://img.shields.io/badge/tests-53%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
 
 </div>
 
@@ -71,7 +71,7 @@
 | 🛡 **安全** | 修改登录密码（校验当前密码，成功后吊销其他设备会话）、人机验证（Turnstile）密钥与容错模式、保存 / 自检 / 清空，标签带状态圆点 |
 | 💾 **数据** | 导入 Chrome / Edge 书签、备份（JSON）、恢复；附明文备份风险提示 |
 
-> **提示**：「恢复默认」只重置外观与搜索设置，**不会删除链接与便签**；备份文件为明文 JSON，包含私有链接与便签，请勿公开分享。
+> **提示**：设置面板是「事务式」的——打开时对可编辑字段做快照，面板内的改动（包括「恢复默认」）先只做预览并显示「未保存」标记；点「保存更改」才提交，点 × / 遮罩 / Esc 关闭会自动回滚，存在未保存改动时会先弹出确认。「恢复默认」只重置外观与搜索设置，**不会删除链接与便签**；备份文件为明文 JSON，包含私有链接与便签，请勿公开分享。
 
 ---
 
@@ -126,7 +126,7 @@
 
 | 按键 | 作用 |
 | --- | --- |
-| `/` | 聚焦搜索框 |
+| `/` 或 `Ctrl / ⌘ + K` | 聚焦搜索框（弹窗打开时这些全局快捷键会被屏蔽，Esc 只关闭最上层弹窗） |
 | `Enter` | 跳转搜索引擎（含 `.` 且无空格时直接打开网址） |
 | `Esc` | 清空搜索 / 关闭弹窗 / 退出禅模式 / 退出编辑模式 |
 | `Shift + Z` | 切换禅模式（搜索框聚焦 3 秒也会自动进入） |
@@ -162,7 +162,7 @@ nexus-nav-main/
 ├── package.json          # deploy / dev / ensure-r2 / test / check
 ├── scripts/
 │   ├── ensure-r2.mjs     # 部署前幂等建桶
-│   └── selftest.mjs      # 49 项零依赖自测
+│   └── selftest.mjs      # 53 项零依赖自测
 └── README.md
 ```
 
@@ -203,11 +203,11 @@ nexus-nav-main/
 npm install       # 安装 wrangler
 npm run dev       # 本地启动 wrangler dev
 npm run deploy    # 自动建桶并部署
-npm test          # 运行 49 项自测断言（零依赖、无需网络）
+npm test          # 运行 53 项自测断言（零依赖、无需网络）
 npm run check     # wrangler 干跑校验
 ```
 
-自测覆盖（49 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、设置面板无 `type="password"` 不变量、搜索框防自动填充不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）与搜索框守护的回滚行为（自动填充前后、非聚焦注入、清空后重灌）。
+自测覆盖（53 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、设置面板无 `type="password"` 不变量、搜索框防自动填充不变量与版本一致性；设置面板事务回滚与快捷键守卫（弹窗打开时屏蔽全局快捷键、Esc 只关最上层、needsSetup 不可被 Esc 关闭）、IME 组合保护；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）与搜索框守护的回滚行为（自动填充前后、非聚焦注入、清空后重灌）。
 
 ---
 
@@ -231,7 +231,7 @@ npm run check     # wrangler 干跑校验
 
 <details>
 <summary><b>设置改乱了想还原？</b></summary>
-<br>「系统设置」底部「恢复默认」只重置背景 / 布局 / 外观 / 搜索引擎，不会动链接与便签。
+<br>「系统设置」底部「恢复默认」只重置背景 / 布局 / 外观 / 搜索引擎，不会动链接与便签；重置后需要点「保存更改」才落库，直接关闭面板（会先确认「放弃更改」）即可恢复原设置。
 </details>
 
 <details>
@@ -255,6 +255,7 @@ npm run check     # wrangler 干跑校验
 
 | 版本 | 主题 | 摘要 |
 | --- | --- | --- |
+| **v22.12.0** | 设置事务与快捷键 | 设置面板改为快照 / 预览 / 保存事务：未保存关闭先确认并自动回滚，新增「未保存」提示；新增 `Ctrl / ⌘ + K` 聚焦搜索；弹窗打开时屏蔽全局快捷键、Esc 只关最上层、初始化流程不可被 Esc 跳过；修复输入法组合期间 Enter 误触发搜索 / 保存 |
 | **v22.11.3** | 设置防填充 | 修复「打开设置后搜索框被灌入账号」：设置面板密码框全部改为 `type="text"` + CSS 遮蔽（页面无静态 `type="password"`），并加显示/隐藏切换；搜索框守护改为常驻 + 基准值回滚，不再因用户输入过一次或 60 秒超时失效 |
 | **v22.11.2** | 设置面板 | 系统设置改为固定尺寸（宽 672px / 高 640px，小屏 88vh 封顶），切换分类不跳动，内容区独立滚动 |
 | **v22.11.1** | 防填充加固 | 搜索框运行时守护升级为「事件拦截 + 持续检查（60 秒）」，覆盖 input / change / focus / pageshow / visibilitychange；其它常驻文本框补齐 autocomplete=off 与密码管理器忽略标记 |

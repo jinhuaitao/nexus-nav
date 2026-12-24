@@ -1,5 +1,18 @@
 /**
- * Cloudflare Worker Navigation Site v22.11.3 (Settings Autofill Fix Edition)
+ * Cloudflare Worker Navigation Site v22.12.0 (Settings Transaction & Shortcut Polish Edition)
+ *
+ * Changelog (v22.12.0 Settings Transaction & Shortcut Polish Edition):
+ * - [FEAT] 设置面板改为「事务式」：打开时对可编辑字段做快照（settingsBackup），
+ *          面板内所有改动（引擎、背景、布局、滑块、恢复默认）先只作用于当前预览；
+ *          点击「保存更改」才提交保存，点 × / 遮罩 / Esc 关闭时自动回滚到打开前的状态，
+ *          若有未保存改动会先弹出确认（「放弃更改」），底部操作栏新增「未保存」状态提示。
+ *          「恢复默认」不再立即落库，而是重置为默认值并提示点击「保存更改」后生效（可取消回滚）。
+ * - [FEAT] 全局快捷键 Ctrl / ⌘ + K 聚焦搜索框（与 `/` 等效）；弹窗打开时屏蔽 `/`、`Shift+Z`、
+ *          `Shift+N` 等全局快捷键，避免把焦点送到遮罩后面的搜索框或叠加弹窗。
+ * - [FIX]  Esc 只关闭最上层弹窗（确认框 → 设置 → 登录 / 链接 / 分组 / 便签），不再一次全关；
+ *          初始化管理员流程（needsSetup）下 Esc 不再能误关登录弹窗。
+ * - [FIX]  搜索框 / 分组名称输入在输入法组合期间按 Enter（确认候选词）不再误触发搜索 / 保存。
+ * - [SYNC] 版本号升级为 22.12.0，自测新增设置事务回滚、快捷键守卫、Esc 顶层关闭与 IME 保护断言。
  *
  * Changelog (v22.11.3 Settings Autofill Fix Edition):
  * - [FIX]  「打开系统设置后顶部搜索框被灌入内容」：v22.11 在设置面板「安全」分类新增了
@@ -231,7 +244,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.11.3";
+const APP_VERSION = "22.12.0";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -495,7 +508,7 @@ const HTML_TEMPLATE = (context) => `
                        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
                        inputmode="search" enterkeyhint="search" aria-label="站内搜索"
                        data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true"
-                       x-model="search" @keydown.enter="doSearch()" @focus="startZenTimer()" @blur="clearZenTimer()" @input="onSearchInput()" :placeholder="getSearchPlaceholder()" class="search-input w-full h-14 pl-14 pr-14 rounded-2xl text-lg outline-none shadow-2xl backdrop-blur-md relative z-10">
+                       x-model="search" @keydown.enter="!($event.isComposing || $event.keyCode === 229) && doSearch()" @focus="startZenTimer()" @blur="clearZenTimer()" @input="onSearchInput()" :placeholder="getSearchPlaceholder()" class="search-input w-full h-14 pl-14 pr-14 rounded-2xl text-lg outline-none shadow-2xl backdrop-blur-md relative z-10">
                 <div class="absolute left-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 pointer-events-none z-20"><i class="fa-solid fa-magnifying-glass text-lg"></i></div>
                 <div x-show="search" @click="clearSearch(); $refs.searchInput.focus()" class="absolute right-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 cursor-pointer hover:opacity-100 transition z-20"><i class="fa-solid fa-times"></i></div>
             </div>
@@ -636,7 +649,7 @@ const HTML_TEMPLATE = (context) => `
         <div class="glass-panel p-6 rounded-2xl w-full max-w-sm" style="background: var(--modal-bg)">
             <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)" x-text="groupForm.id ? '重构区域' : '开拓新区域'"></h3>
             <div class="space-y-4 mb-6">
-                <input type="text" x-model="groupForm.name" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="区域名称" class="search-input w-full p-3.5 rounded-xl font-bold text-center" @keydown.enter="saveGroup()">
+                <input type="text" x-model="groupForm.name" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="区域名称" class="search-input w-full p-3.5 rounded-xl font-bold text-center" @keydown.enter="!($event.isComposing || $event.keyCode === 229) && saveGroup()">
                 <div @click="groupForm.isPrivate = !groupForm.isPrivate" class="p-3 rounded-xl border flex items-center gap-3 cursor-pointer transition select-none" :class="groupForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10' : 'border-gray-500/20 bg-gray-500/5'"><div class="w-5 h-5 rounded-full border flex items-center justify-center" :class="groupForm.isPrivate ? 'bg-amber-500 border-amber-500 text-black' : 'border-gray-500 text-transparent'"><i class="fa-solid fa-check text-[10px]"></i></div><span class="text-sm font-medium" :class="groupForm.isPrivate ? 'text-amber-500' : 'text-gray-500'">设为私有 (隐形模式)</span></div>
             </div>
             <div class="flex gap-3"><button @click="deleteGroup()" x-show="groupForm.id" class="px-4 py-3 rounded-xl bg-red-500/10 text-red-500 hover:bg-red-500 hover:text-white transition"><i class="fa-solid fa-trash"></i></button><div class="flex-1"></div><button @click="modals.group = false" class="px-5 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 transition" style="color: var(--text-secondary)">取消</button><button @click="saveGroup()" class="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg">确认</button></div>
@@ -651,14 +664,14 @@ const HTML_TEMPLATE = (context) => `
          整个设置面板仍必须保持 <template x-if="modals.settings"> 按需渲染（不能退回 x-show）：
          「安全」分类里有 Secret Key 密码框，常驻 DOM 会再次触发浏览器自动填充。 -->
     <template x-if="modals.settings">
-    <div role="dialog" aria-modal="true" aria-label="系统设置" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="modals.settings = false">
+    <div role="dialog" aria-modal="true" aria-label="系统设置" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="closeSettings()">
         <div class="glass-panel rounded-2xl w-full max-w-2xl h-[640px] max-h-[88vh] flex flex-col overflow-hidden" style="background: var(--modal-bg)">
             <div class="flex items-start justify-between gap-4 px-5 sm:px-6 pt-5 pb-4 border-b shrink-0" style="border-color: var(--glass-border)">
                 <div class="min-w-0">
                     <h3 class="text-lg font-bold" style="color: var(--text-primary)">系统设置</h3>
                     <p class="text-[11px] mt-0.5" style="color: var(--text-secondary)">按分类管理外观、搜索、安全与数据</p>
                 </div>
-                <button type="button" @click="modals.settings = false" aria-label="关闭设置" title="关闭 (Esc)" class="w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition hover:bg-gray-500/10" style="color: var(--text-secondary)"><i class="fa-solid fa-xmark text-sm"></i></button>
+                <button type="button" @click="closeSettings()" aria-label="关闭设置" title="关闭 (Esc)" class="w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition hover:bg-gray-500/10" style="color: var(--text-secondary)"><i class="fa-solid fa-xmark text-sm"></i></button>
             </div>
             <div class="px-5 sm:px-6 pt-4 shrink-0">
                 <div role="tablist" aria-label="设置分类" class="flex gap-1 p-1 rounded-xl bg-gray-500/10 border" style="border-color: var(--glass-border)">
@@ -797,9 +810,10 @@ const HTML_TEMPLATE = (context) => `
                     </div>
                 </div>
             </div>
-            <div class="flex gap-3 px-5 sm:px-6 py-4 border-t shrink-0" style="border-color: var(--glass-border)">
+            <div class="flex items-center gap-3 px-5 sm:px-6 py-4 border-t shrink-0" style="border-color: var(--glass-border)">
                 <button @click="resetSettings()" class="px-5 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 text-sm font-bold transition" style="color: var(--text-secondary)">恢复默认</button>
-                <button @click="saveSettings(); modals.settings=false" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20 transition">保存更改</button>
+                <span x-show="settingsDirty" class="flex items-center gap-1.5 text-[11px] font-medium text-amber-400 shrink-0"><i class="fa-solid fa-circle text-[5px] animate-pulse"></i>未保存</span>
+                <button @click="saveSettingsAndClose()" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20 transition">保存更改</button>
             </div>
         </div>
     </div>
@@ -850,6 +864,10 @@ const HTML_TEMPLATE = (context) => `
                 pwdForm: { current: '', next: '', confirm: '' }, pwdSaving: false,
                 // 🟢 设置面板敏感输入框的「显示 / 隐藏」开关（v22.11.3：输入框改用 type=text + CSS 遮蔽）
                 pwdReveal: false, tsReveal: false,
+                // 🟢 设置面板「事务式」快照（v22.12.0）：打开时记录可编辑字段，关闭未保存则回滚；
+                //    memo 不在可编辑字段内，避免误伤便签内容。
+                settingsBackup: null,
+                settingsEditableKeys: ['bgType', 'customBg', 'blur', 'engine', 'customSearchUrl', 'showBgInLight', 'iconSize', 'layoutWidth', 'iconOpacity', 'cardOpacity', 'headerOpacity'],
                 engines: [
                     { name: 'Google', val: 'google', icon: 'fa-brands fa-google', url: 'https://www.google.com/search?q=' },
                     { name: 'Bing', val: 'bing', icon: 'fa-brands fa-microsoft', url: 'https://www.bing.com/search?q=' },
@@ -1030,19 +1048,42 @@ const HTML_TEMPLATE = (context) => `
                 },
 
                 handleKeydown(e) {
-                    if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') {
+                    const ae = document.activeElement || {};
+                    const tag = ae.tagName || '';
+                    const anyModal = !!(this.modals.login || this.modals.link || this.modals.group || this.modals.settings || this.modals.memo || this.confirmBox.show);
+                    if (tag === 'INPUT' || tag === 'TEXTAREA') {
                         if (e.key === 'Escape') {
-                            if (document.activeElement === this.$refs.searchInput && this.search) this.clearSearch();
-                            document.activeElement.blur(); this.closeAllModals();
+                            if (ae === this.$refs.searchInput && this.search) this.clearSearch();
+                            if (typeof ae.blur === 'function') ae.blur();
+                            this.closeTopModal();
                         }
                         return;
                     }
-                    if (e.key === '/') { e.preventDefault(); this.$refs.searchInput.focus(); }
+                    // 弹窗打开时只响应 Esc（关闭最上层弹窗），屏蔽其它全局快捷键：
+                    // 否则「/」会把焦点送到遮罩后面的搜索框，「Shift+N」会在设置面板上再叠一层便签。
+                    if (anyModal) {
+                        if (e.key === 'Escape') this.closeTopModal();
+                        return;
+                    }
+                    if (e.key === '/' || ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'k' || e.key === 'K'))) {
+                        e.preventDefault(); this.$refs.searchInput.focus(); return;
+                    }
                     if (e.key === 'Escape') { this.closeAllModals(); this.zenMode = false; if(this.search) this.clearSearch(); if(this.editMode) this.toggleEditMode(); }
                     if (e.key === 'Z' && e.shiftKey) { this.toggleZen(); }
                     if (e.key === 'N' && e.shiftKey && this.isLoggedIn) { this.modals.memo = true; }
                 },
-                closeAllModals() { this.closeLogin(); this.modals.link = false; this.modals.group = false; this.modals.settings = false; this.modals.memo = false; this.confirmBox.show = false; this.closeMenu(); },
+                // 🟢 Esc 只关闭最上层弹窗（确认框 → 设置 → 登录 / 链接 / 分组 / 便签），
+                //    不再一次全关；初始化管理员流程（needsSetup）不允许被 Esc 跳过。
+                closeTopModal() {
+                    if (this.confirmBox.show) { this.confirmBox.show = false; return; }
+                    if (this.modals.settings) { this.closeSettings(); return; }
+                    if (this.modals.login) { if (!this.needsSetup) this.closeLogin(); return; }
+                    if (this.modals.link) { this.modals.link = false; return; }
+                    if (this.modals.group) { this.modals.group = false; return; }
+                    if (this.modals.memo) { this.modals.memo = false; return; }
+                    this.closeAllModals();
+                },
+                closeAllModals() { this.closeLogin(); this.modals.link = false; this.modals.group = false; this.discardSettings(); this.modals.memo = false; this.confirmBox.show = false; this.closeMenu(); },
                 toggleZen() { this.zenMode = !this.zenMode; },
                 
                 toggleEditMode() {
@@ -1543,7 +1584,27 @@ const HTML_TEMPLATE = (context) => `
                 dismissTsWarning() { this.tsWarning = ''; try { sessionStorage.removeItem('nexus_ts_warning'); } catch (e) {} },
 
                 // 🟢 Turnstile：设置页配置
-                openSettings() { this.settingsTab = 'appearance'; this.pwdForm = { current: '', next: '', confirm: '' }; this.pwdReveal = false; this.tsReveal = false; this.modals.settings = true; this.loadTurnstile(); },
+                // 🟢 设置面板「事务式」编辑（v22.12.0）：打开时快照 → 面板内改动只做预览 →
+                //    点「保存更改」提交；点 × / 遮罩 / Esc 关闭时回滚，有未保存改动先弹确认。
+                snapshotSettings() { const b = {}; this.settingsEditableKeys.forEach(k => { b[k] = this.settings[k]; }); this.settingsBackup = b; },
+                restoreSettings() {
+                    if (!this.settingsBackup) return false;
+                    let changed = false;
+                    this.settingsEditableKeys.forEach(k => { if (this.settings[k] !== this.settingsBackup[k]) { this.settings[k] = this.settingsBackup[k]; changed = true; } });
+                    if (changed) this.updateCSSVars();
+                    return changed;
+                },
+                get settingsDirty() { if (!this.settingsBackup) return false; return this.settingsEditableKeys.some(k => this.settings[k] !== this.settingsBackup[k]); },
+                openSettings() { this.settingsTab = 'appearance'; this.pwdForm = { current: '', next: '', confirm: '' }; this.pwdReveal = false; this.tsReveal = false; this.snapshotSettings(); this.modals.settings = true; this.loadTurnstile(); },
+                discardSettings() { this.restoreSettings(); this.settingsBackup = null; this.modals.settings = false; this.pwdForm = { current: '', next: '', confirm: '' }; this.pwdReveal = false; this.tsReveal = false; },
+                closeSettings() {
+                    if (this.settingsDirty) {
+                        this.askConfirm('设置面板里有尚未保存的更改，关闭后会恢复为打开前的状态。', () => this.discardSettings(), { okText: '放弃更改' });
+                        return;
+                    }
+                    this.discardSettings();
+                },
+                async saveSettingsAndClose() { this.settingsBackup = null; this.modals.settings = false; await this.saveSettings(); },
                 computeTsBadge() {
                     if (this.ts.emergencyOff) { this.ts.badgeText = '已应急关闭'; this.ts.badgeClass = 'border-red-500/30 text-red-400'; return; }
                     if (this.ts.enabled) { this.ts.badgeText = this.ts.source === 'env' ? '已启用（环境变量）' : '已启用'; this.ts.badgeClass = 'border-emerald-500/30 text-emerald-400'; return; }
@@ -1621,7 +1682,8 @@ const HTML_TEMPLATE = (context) => `
                     finally { this.pwdSaving = false; }
                 },
                 exportData() { const blob = new Blob([JSON.stringify({ version: 'v${APP_VERSION}', exportedAt: new Date().toISOString(), data: this.groups, settings: this.settings }, null, 2)], {type: "application/json"}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'nexus_backup_' + new Date().toISOString().slice(0, 10) + '.json'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(() => { try { URL.revokeObjectURL(a.href); } catch(e) {} }, 1000); this.showToast('备份已导出'); },
-                resetSettings() { this.askConfirm('将把背景 / 布局 / 外观等设置恢复为默认值（不会删除任何链接），确定继续？', () => { this.settings = { ...this.settings, bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75 }; this.updateCSSVars(); this.saveAll(); this.showToast('已恢复默认设置'); }, { okText: '恢复默认', danger: false }); },
+                // 「恢复默认」只改当前表单（预览），点「保存更改」才落库；取消 / 关闭设置面板会回滚
+                resetSettings() { this.askConfirm('将把背景 / 布局 / 外观 / 搜索引擎恢复为默认值（不会删除任何链接），点击「保存更改」后生效。', () => { this.settings = { ...this.settings, bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75 }; this.updateCSSVars(); this.showToast('已恢复默认值，点击「保存更改」后生效'); }, { okText: '恢复默认', danger: false }); },
                 
                 // 🟢 FIXED: Prevent browser "Reload site?" prompt by clearing saving status
                 importData(e) { 
