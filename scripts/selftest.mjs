@@ -372,26 +372,6 @@ await test('搜索框防自动填充：无 name、autocomplete=off、忽略标�
   assert.ok(workerSrc.includes('x-model="linkForm.url" @blur="fetchMetadata()" autocomplete="off"'));
   assert.ok(workerSrc.includes('x-model="groupForm.name" autocomplete="off"'));
 });
-await test('v22.12 完善功能：快捷键帮助 / 折叠记忆 / 数据概览 / 书签导出与去重', () => {
-  // 快捷键帮助面板与菜单入口
-  assert.ok(workerSrc.includes('modals.help'));
-  assert.ok(workerSrc.includes("e.key === '?'"));
-  assert.ok(workerSrc.includes('aria-label="快捷键帮助"'));
-  assert.ok(workerSrc.includes('openLinkModal(); open=false'));
-  // 分组折叠记忆
-  assert.ok(workerSrc.includes('persistCollapse(group.id, collapsed)'));
-  assert.ok(workerSrc.includes('nexus_collapsed'));
-  // 数据概览与备份时间
-  assert.ok(workerSrc.includes('get stats()'));
-  assert.ok(workerSrc.includes('nexus_last_backup'));
-  assert.ok(workerSrc.includes('exportBookmarksHtml()'));
-  assert.ok(workerSrc.includes('NETSCAPE-Bookmark-file-1'));
-  // 书签导入去重 / 过滤与导出转义
-  assert.ok(workerSrc.includes('重复或无效链接'));
-  assert.ok(workerSrc.includes("replace(/&/g, '&amp;')"));
-  // 恢复备份确认框包含摘要
-  assert.ok(workerSrc.includes('备份信息：'));
-});
 await test('页面不再包含内联事件处理器（onerror/onload/onclick=）', () => {
   const htmlPart = workerSrc.slice(workerSrc.indexOf('const HTML_TEMPLATE'), workerSrc.indexOf('async function hashText'));
   assert.equal(/\son(click|error|load|change|input|submit)="/.test(htmlPart), false);
@@ -583,10 +563,6 @@ await test('前端 normalizeUrl 只放行 http/https（真实执行页面脚本�
     app.groups = [{ id: 'g1', items: [{ id: '1', url: 'https://ok.com' }, { id: '2', url: 'javascript:alert(1)' }, null, { id: '3', url: 'example.net' }] }];
     assert.equal(app.sanitizeLinks(), 2);
     assert.deepEqual(app.groups[0].items.map(i => i.url), ['https://ok.com/', 'https://example.net/']);
-    // v22.12 数据概览统计
-    app.settings.memo = 'abc';
-    app.groups = [{ id: 'g1', items: [{ id: '1', url: 'https://ok.com', isPrivate: true }, { id: '2', url: 'https://x.com' }] }, { id: 'g2', items: [] }];
-    assert.deepEqual(app.stats, { groups: 2, links: 2, privateLinks: 1, memo: 3 });
   } finally {
     globalThis.window = prev.window; globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
   }

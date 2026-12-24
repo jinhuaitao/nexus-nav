@@ -5,10 +5,10 @@
 **部署在 Cloudflare Worker 上的个人导航站**  
 分组书签 · 即时搜索 · 快速便签 · 玻璃拟态外观 · 安全加固
 
-[![Version](https://img.shields.io/badge/version-22.12.0-6366f1?style=flat-square)](package.json)
+[![Version](https://img.shields.io/badge/version-22.11.2-6366f1?style=flat-square)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Storage](https://img.shields.io/badge/storage-R2%20Bucket-0ea5e9?style=flat-square)](https://developers.cloudflare.com/r2/)
-[![Tests](https://img.shields.io/badge/tests-48%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
+[![Tests](https://img.shields.io/badge/tests-47%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
 
 </div>
 
@@ -19,12 +19,11 @@
 | | |
 | :-- | :-- |
 | 🔍 **即时搜索** | 输入即筛选分组与卡片（名称 / 标题 / 描述 / 网址），回车跳转搜索引擎，支持自定义引擎 |
-| 🗂 **分组管理** | 分组与卡片均可拖拽排序（组内 / 跨组），支持私密分组、右键菜单、编辑模式；分组折叠状态自动记忆 |
-| ⌨️ **快捷键帮助** | 按 `?` 或从用户菜单打开快捷键面板；用户菜单可直接「新建链接」 |
+| 🗂 **分组管理** | 分组与卡片均可拖拽排序（组内 / 跨组），支持私密分组、右键菜单、编辑模式 |
 | 📝 **快速便签** | `Shift+N` 随时记录，自动保存，仅登录后可见 |
 | 🎨 **外观定制** | Bing 每日壁纸或自定义图片 / 视频背景、毛玻璃、卡片浓度、图标尺寸、深浅主题 |
 | 🔐 **安全加固** | PBKDF2 口令、应用内修改密码（自动吊销其他会话）、哈希会话、登录限流、CSP + SRI、SSRF 防护、可选 Turnstile |
-| 📦 **导入导出** | Chrome / Edge 书签按文件夹自动分组并自动去重；导出 Netscape HTML 书签；JSON 备份与恢复（覆盖前显示备份摘要并二次确认，仅接受 http/https 链接） |
+| 📦 **导入导出** | Chrome / Edge 书签按文件夹自动分组，JSON 备份与恢复（覆盖前二次确认，仅接受 http/https 链接） |
 | 🛡 **可靠保存** | 保存失败不再静默丢数据：保持「待保存」提示，恢复在线 / 切回页面自动补发 |
 | 📱 **PWA** | 可安装到桌面 / 主屏；Service Worker 只缓存白名单 CDN 静态资源 |
 
@@ -70,7 +69,7 @@
 | 🎨 **外观** | 背景源（Bing / 自定义 URL）、布局宽度、顶部栏透明度、图标大小、背景模糊、图标透明度、卡片浓度、浅色模式保留壁纸 |
 | 🔍 **搜索** | 默认搜索引擎（与顶部快捷标签同步）、自定义搜索引擎地址前缀 |
 | 🛡 **安全** | 修改登录密码（校验当前密码，成功后吊销其他设备会话）、人机验证（Turnstile）密钥与容错模式、保存 / 自检 / 清空，标签带状态圆点 |
-| 💾 **数据** | 数据概览（分组 / 链接 / 私有链接 / 便签字数）、导入 Chrome / Edge 书签（自动去重）、备份（JSON）、导出书签（HTML）、恢复（显示备份摘要）；附明文备份风险提示 |
+| 💾 **数据** | 导入 Chrome / Edge 书签、备份（JSON）、恢复；附明文备份风险提示 |
 
 > **提示**：「恢复默认」只重置外观与搜索设置，**不会删除链接与便签**；备份文件为明文 JSON，包含私有链接与便签，请勿公开分享。
 
@@ -132,7 +131,6 @@
 | `Esc` | 清空搜索 / 关闭弹窗 / 退出禅模式 / 退出编辑模式 |
 | `Shift + Z` | 切换禅模式（搜索框聚焦 3 秒也会自动进入） |
 | `Shift + N` | 打开快速便签（需登录） |
-| `?` | 打开快捷键帮助面板 |
 
 ---
 
@@ -163,7 +161,7 @@ nexus-nav-main/
 ├── package.json          # deploy / dev / ensure-r2 / test / check
 ├── scripts/
 │   ├── ensure-r2.mjs     # 部署前幂等建桶
-│   └── selftest.mjs      # 48 项零依赖自测
+│   └── selftest.mjs      # 47 项零依赖自测
 └── README.md
 ```
 
@@ -204,11 +202,11 @@ nexus-nav-main/
 npm install       # 安装 wrangler
 npm run dev       # 本地启动 wrangler dev
 npm run deploy    # 自动建桶并部署
-npm test          # 运行 48 项自测断言（零依赖、无需网络）
+npm test          # 运行 47 项自测断言（零依赖、无需网络）
 npm run check     # wrangler 干跑校验
 ```
 
-自测覆盖（48 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、搜索框防自动填充不变量、快捷键帮助 / 折叠记忆 / 数据概览 / 书签导出与去重、版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单与数据概览统计（防止模板字符串吞掉正则转义）。
+自测覆盖（47 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、搜索框防自动填充不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）。
 
 ---
 
@@ -255,7 +253,6 @@ npm run check     # wrangler 干跑校验
 
 | 版本 | 主题 | 摘要 |
 | --- | --- | --- |
-| **v22.12.0** | 体验完善 | 快捷键帮助面板（`?`）与「新建链接」菜单入口；分组折叠状态记忆；导出 HTML 书签；导入书签自动去重并过滤非法链接；设置 → 数据新增概览统计、上次备份时间与恢复摘要 |
 | **v22.11.2** | 设置面板 | 系统设置改为固定尺寸（宽 672px / 高 640px，小屏 88vh 封顶），切换分类不跳动，内容区独立滚动 |
 | **v22.11.1** | 防填充加固 | 搜索框运行时守护升级为「事件拦截 + 持续检查（60 秒）」，覆盖 input / change / focus / pageshow / visibilitychange；其它常驻文本框补齐 autocomplete=off 与密码管理器忽略标记 |
 | **v22.11** | 密码与可靠性 | 应用内修改密码并吊销其他会话；统一 JSON 体校验与 4MB 字节级限制；损坏数据容错；保存失败提示与自动重试；链接仅允许 http/https；HSTS / Permissions-Policy；弹窗无障碍属性 |
