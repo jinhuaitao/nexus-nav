@@ -11,7 +11,7 @@
  *  6. /api/data 未登录过滤私有分组、私有链接与便签
  *  7. /api/meta 鉴权与 URL 白名单
  *  8. 响应头：CSP（nonce 覆盖全部内联脚本）、无通配 CORS、no-store、HSTS / Permissions-Policy
- *  9. 登录弹窗不变量（x-if 按需渲染 + autocomplete 标注）与 SRI 完整性标记
+ *  9. 登录弹窗不变量（x-if 按需渲染 + autocomplete 标注）、搜索框防自动填充与 SRI 完整性标记
  * 10. 修改密码：鉴权、当前密码校验、强度校验、吊销其他会话
  * 11. 数据接口健壮性：损坏 JSON 容错、非法结构 400、字节级 4MB 限制
  * 12. JSON 请求体校验（null / 数组 / 非法 JSON）与 SSRF 规则补充
@@ -351,6 +351,27 @@ await test('登录弹窗保持 x-if 按需渲染，且用户名/密码框保留 
   assert.ok(workerSrc.includes('autocomplete="current-password"'));
   assert.ok(workerSrc.includes('autocomplete="new-password"'));
 });
+await test('搜索框防自动填充：无 name、autocomplete=off、忽略标记齐全且有运行时守护', () => {
+  const tag = (workerSrc.match(/<input x-ref="searchInput"[\s\S]*?>/) || [''])[0];
+  assert.ok(tag, '应存在搜索输入框');
+  assert.ok(tag.includes('autocomplete="off"'));
+  assert.ok(!/\sname\s*=/.test(tag), '搜索框不应带 name 属性（避免浏览器表单历史）');
+  for (const marker of ['data-form-type="other"', 'data-lpignore="true"', 'data-1p-ignore', 'data-bwignore="true"']) {
+    assert.ok(tag.includes(marker), '缺少忽略标记 ' + marker);
+  }
+  // 运行时守护：事件拦截 + 持续轮询 + 生命周期兜底
+  assert.ok(workerSrc.includes("searchEl.addEventListener('input', scrubSearch)"));
+  assert.ok(workerSrc.includes("searchEl.addEventListener('change', scrubSearch)"));
+  assert.ok(workerSrc.includes("window.addEventListener('pageshow', scrubSearch)"));
+  assert.ok(workerSrc.includes("window.addEventListener('focus', scrubSearch)"));
+  assert.ok(workerSrc.includes('guardTimer'));
+  assert.ok(workerSrc.includes('this._searchTyped'));
+  assert.ok(workerSrc.includes('insertReplacementText'));
+  // 其它常驻 DOM 的文本框也要带 autocomplete=off，避免被当成用户名框
+  assert.ok(!/<textarea[^>]*x-model="settings\.memo"(?![^>]*autocomplete="off")/.test(workerSrc));
+  assert.ok(workerSrc.includes('x-model="linkForm.url" @blur="fetchMetadata()" autocomplete="off"'));
+  assert.ok(workerSrc.includes('x-model="groupForm.name" autocomplete="off"'));
+});
 await test('页面不再包含内联事件处理器（onerror/onload/onclick=）', () => {
   const htmlPart = workerSrc.slice(workerSrc.indexOf('const HTML_TEMPLATE'), workerSrc.indexOf('async function hashText'));
   assert.equal(/\son(click|error|load|change|input|submit)="/.test(htmlPart), false);
@@ -518,6 +539,7 @@ await test('弹窗带 role="dialog" 与 aria-modal，修改密码 UI 已接入',
   assert.ok(workerSrc.includes('/api/password'));
   assert.ok(workerSrc.includes('changePassword()'));
   assert.ok(workerSrc.includes('normalizeUrl(raw)'));
+  assert.ok(workerSrc.includes('max-w-2xl h-[640px] max-h-[88vh]'), '设置面板应为固定尺寸');
 });
 await test('前端 normalizeUrl 只放行 http/https（真实执行页面脚本，防止模板字符串吞掉正则转义）', async () => {
   const res = await nexus.fetch(new Request('https://nav.test/'), makeEnv(makeR2()));

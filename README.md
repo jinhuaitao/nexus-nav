@@ -5,10 +5,10 @@
 **部署在 Cloudflare Worker 上的个人导航站**  
 分组书签 · 即时搜索 · 快速便签 · 玻璃拟态外观 · 安全加固
 
-[![Version](https://img.shields.io/badge/version-22.11.0-6366f1?style=flat-square)](package.json)
+[![Version](https://img.shields.io/badge/version-22.11.2-6366f1?style=flat-square)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Storage](https://img.shields.io/badge/storage-R2%20Bucket-0ea5e9?style=flat-square)](https://developers.cloudflare.com/r2/)
-[![Tests](https://img.shields.io/badge/tests-46%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
+[![Tests](https://img.shields.io/badge/tests-47%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
 
 </div>
 
@@ -62,7 +62,7 @@
 
 ## ⚙️ 系统设置
 
-设置面板按四类组织，顶部标签切换，底部「恢复默认 / 保存更改」始终可见。
+设置面板按四类组织，顶部标签切换，底部「恢复默认 / 保存更改」始终可见。面板为固定尺寸（宽 672px、高 640px，小屏由 88vh 封顶），切换分类时不会上下跳动，内容超出时仅中间内容区滚动。
 
 | 分类 | 内容 |
 | --- | --- |
@@ -161,7 +161,7 @@ nexus-nav-main/
 ├── package.json          # deploy / dev / ensure-r2 / test / check
 ├── scripts/
 │   ├── ensure-r2.mjs     # 部署前幂等建桶
-│   └── selftest.mjs      # 46 项零依赖自测
+│   └── selftest.mjs      # 47 项零依赖自测
 └── README.md
 ```
 
@@ -202,11 +202,11 @@ nexus-nav-main/
 npm install       # 安装 wrangler
 npm run dev       # 本地启动 wrangler dev
 npm run deploy    # 自动建桶并部署
-npm test          # 运行 46 项自测断言（零依赖、无需网络）
+npm test          # 运行 47 项自测断言（零依赖、无需网络）
 npm run check     # wrangler 干跑校验
 ```
 
-自测覆盖（46 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）。
+自测覆盖（47 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、搜索框防自动填充不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）。
 
 ---
 
@@ -224,7 +224,7 @@ npm run check     # wrangler 干跑校验
 
 <details>
 <summary><b>搜索框被自动填充了账号？</b></summary>
-<br>v22.7 已修复：登录与设置弹窗改为按需渲染，页面在未打开弹窗时不存在任何密码框；搜索框补齐防填充属性并刻意不加 `name`，同时在 200ms / 800ms / 2000ms / load / pageshow 五个时间点兜底复位。修改弹窗时请保持 `<template x-if="modals.login">` 与 `autocomplete` 标注（已写入自测）。
+<br>v22.7 已修复根因：登录与设置弹窗改为按需渲染，页面在未打开弹窗时不存在任何密码框；搜索框补齐防填充属性并刻意不加 `name`。v22.11.1 进一步加固：运行时守护覆盖 `input` / `change` / `load` / `pageshow` / `focus` / `visibilitychange`，并在用户真正输入前每 400ms 检查一次（最长 60 秒）；只有真实按键、粘贴、输入法组合、拖入才算用户输入，点击聚焦不算，密码管理器在聚焦瞬间灌入的值同样会被抹掉。修改弹窗时请保持 `<template x-if="modals.login">` 与 `autocomplete` 标注（已写入自测）。
 </details>
 
 <details>
@@ -253,6 +253,8 @@ npm run check     # wrangler 干跑校验
 
 | 版本 | 主题 | 摘要 |
 | --- | --- | --- |
+| **v22.11.2** | 设置面板 | 系统设置改为固定尺寸（宽 672px / 高 640px，小屏 88vh 封顶），切换分类不跳动，内容区独立滚动 |
+| **v22.11.1** | 防填充加固 | 搜索框运行时守护升级为「事件拦截 + 持续检查（60 秒）」，覆盖 input / change / focus / pageshow / visibilitychange；其它常驻文本框补齐 autocomplete=off 与密码管理器忽略标记 |
 | **v22.11** | 密码与可靠性 | 应用内修改密码并吊销其他会话；统一 JSON 体校验与 4MB 字节级限制；损坏数据容错；保存失败提示与自动重试；链接仅允许 http/https；HSTS / Permissions-Policy；弹窗无障碍属性 |
 | v22.10 | 设置分类 | 设置面板拆分为 外观 / 搜索 / 安全 / 数据 四类；新增默认引擎切换与备份风险提示 |
 | v22.9.2 | 安全加固 | PBKDF2 口令、会话哈希存储、CSP + SRI、`/api/meta` 限流与逐跳校验、移除通配 CORS |

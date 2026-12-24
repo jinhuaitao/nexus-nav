@@ -1,5 +1,20 @@
 /**
- * Cloudflare Worker Navigation Site v22.11.0 (Password & Reliability Edition)
+ * Cloudflare Worker Navigation Site v22.11.2 (Fixed Settings Panel Edition)
+ *
+ * Changelog (v22.11.2 Fixed Settings Panel Edition):
+ * - [UI]  系统设置面板改为固定尺寸：宽 max-w-2xl（672px）、高 640px（小屏由 max-h-[88vh] 兜底），
+ *         切换「外观 / 搜索 / 安全 / 数据」分类时面板不再随内容多少上下跳动；
+ *         内容区 flex-1 min-h-0 overflow-y-auto 独立滚动，标题栏与底部操作栏保持固定。
+ *
+ * Changelog (v22.11.1 Autofill Hardening Edition):
+ * - [FIX]  顶部搜索框防自动填充加固：运行时守护从「仅 200/800/2000ms 三个时间点」升级为
+ *          「事件拦截 + 多时间点 + 每 400ms 持续检查（最长 60 秒，用户真正输入即停）」，
+ *          并覆盖 input / change / load / pageshow / window focus / visibilitychange。
+ *          只有真实按键、粘贴、输入法组合、拖入或用户 beforeinput 才记为「用户输入」，
+ *          点击聚焦不算 —— 密码管理器在聚焦瞬间灌值同样会被抹掉。
+ * - [FIX]  其它常驻 DOM 的文本框（便签、链接 / 分组弹窗、设置里的 URL 输入）补齐
+ *          autocomplete=off 与密码管理器忽略标记，避免设置面板打开时被当成「用户名框」。
+ * - [SYNC] 版本号升级为 22.11.1，自测新增搜索框防填充不变量断言。
  *
  * Changelog (v22.11 Password & Reliability Edition):
  * - [FEAT] 新增 POST /api/password：校验当前密码后以 PBKDF2 重写凭据，并吊销除当前会话外的
@@ -197,7 +212,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.11.0";
+const APP_VERSION = "22.11.2";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -448,12 +463,13 @@ const HTML_TEMPLATE = (context) => `
             <div class="relative group transform transition-all duration-300 focus-within:scale-105">
                 <!-- 刻意不加 name 属性：浏览器的「表单历史」是按 (form, name) 记录的，没有 name 就不会攒历史下拉。
                      其余属性是各家浏览器 / 密码管理器的关闭开关：
-                     autocomplete=off 通用；data-form-type/data-lpignore/data-1p-ignore 分别对应
-                     Dashlane / LastPass / 1Password，防止它们往这个输入框里注入自动填充图标。 -->
+                     autocomplete=off 通用；data-form-type/data-lpignore/data-1p-ignore/data-bwignore
+                     分别对应 Dashlane / LastPass / 1Password / Bitwarden，防止它们往这个输入框里注入自动填充。
+                     运行时还有第二道保险（见 init() 里的 scrubSearch）：任何「用户未输入却出现的内容」都会被抹掉。 -->
                 <input x-ref="searchInput" type="text"
                        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
                        inputmode="search" enterkeyhint="search" aria-label="站内搜索"
-                       data-form-type="other" data-lpignore="true" data-1p-ignore
+                       data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true"
                        x-model="search" @keydown.enter="doSearch()" @focus="startZenTimer()" @blur="clearZenTimer()" @input="onSearchInput()" :placeholder="getSearchPlaceholder()" class="search-input w-full h-14 pl-14 pr-14 rounded-2xl text-lg outline-none shadow-2xl backdrop-blur-md relative z-10">
                 <div class="absolute left-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 pointer-events-none z-20"><i class="fa-solid fa-magnifying-glass text-lg"></i></div>
                 <div x-show="search" @click="search = ''; $refs.searchInput.focus()" class="absolute right-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 cursor-pointer hover:opacity-100 transition z-20"><i class="fa-solid fa-times"></i></div>
@@ -510,7 +526,7 @@ const HTML_TEMPLATE = (context) => `
     <div x-show="modals.memo" role="dialog" aria-modal="true" aria-label="快速便签" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.memo = false">
         <div class="glass-panel p-6 rounded-2xl w-full max-w-lg h-[60vh] flex flex-col" style="background: var(--modal-bg)">
             <div class="flex justify-between items-center mb-4"><h3 class="text-lg font-bold flex items-center gap-2" style="color: var(--text-primary)"><i class="fa-solid fa-note-sticky text-yellow-400"></i> 快速便签</h3><div class="text-xs opacity-50" x-text="status.saving ? '保存中...' : '自动保存'"></div></div>
-            <textarea x-model="settings.memo" @input.debounce.1000ms="saveSettings()" class="memo-area w-full flex-1 text-base p-4 rounded-xl bg-gray-500/5 text-white/90" placeholder="写下你的想法..."></textarea>
+            <textarea x-model="settings.memo" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" @input.debounce.1000ms="saveSettings()" class="memo-area w-full flex-1 text-base p-4 rounded-xl bg-gray-500/5 text-white/90" placeholder="写下你的想法..."></textarea>
             <div class="mt-4 flex justify-end"><button @click="modals.memo = false" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-bold shadow-lg shadow-indigo-500/20">关闭</button></div>
         </div>
     </div>
@@ -581,11 +597,11 @@ const HTML_TEMPLATE = (context) => `
         <div class="glass-panel p-6 rounded-2xl w-full max-w-md relative" style="background: var(--modal-bg)">
             <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)" x-text="linkForm.id ? '编辑信标' : '新建信标'"></h3>
             <div class="space-y-4">
-                <div class="relative"><input type="text" x-model="linkForm.url" @blur="fetchMetadata()" placeholder="https://" class="search-input w-full p-3 pl-10 rounded-xl" :class="{'border-indigo-500': status.fetchingMeta}"><i class="fa-solid fa-globe absolute left-3.5 top-3.5 opacity-40"></i><div x-show="status.fetchingMeta" class="absolute right-3 top-3.5 text-indigo-400 animate-spin"><i class="fa-solid fa-circle-notch"></i></div></div>
-                <input type="text" x-model="linkForm.title" placeholder="标题 (自动获取)" class="search-input w-full p-3 rounded-xl">
-                <input type="text" x-model="linkForm.desc" placeholder="描述 (可选)" class="search-input w-full p-3 rounded-xl">
+                <div class="relative"><input type="text" x-model="linkForm.url" @blur="fetchMetadata()" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="https://" class="search-input w-full p-3 pl-10 rounded-xl" :class="{'border-indigo-500': status.fetchingMeta}"><i class="fa-solid fa-globe absolute left-3.5 top-3.5 opacity-40"></i><div x-show="status.fetchingMeta" class="absolute right-3 top-3.5 text-indigo-400 animate-spin"><i class="fa-solid fa-circle-notch"></i></div></div>
+                <input type="text" x-model="linkForm.title" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="标题 (自动获取)" class="search-input w-full p-3 rounded-xl">
+                <input type="text" x-model="linkForm.desc" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="描述 (可选)" class="search-input w-full p-3 rounded-xl">
                 <div class="relative"><select x-model="linkForm.groupId" class="search-input w-full p-3 pl-10 rounded-xl appearance-none cursor-pointer" style="background-color: var(--modal-bg)"><template x-for="g in groups" :key="g.id"><option :value="g.id" x-text="g.name"></option></template></select><i class="fa-solid fa-folder absolute left-3.5 top-3.5 opacity-40 pointer-events-none"></i><i class="fa-solid fa-chevron-down absolute right-3.5 top-3.5 opacity-40 pointer-events-none text-xs"></i></div>
-                <div class="flex gap-3"><div class="flex-1 relative"><input type="text" x-model="linkForm.iconUrl" placeholder="图标 URL" class="search-input w-full p-3 pl-9 rounded-xl text-sm"><img :src="linkForm.iconUrl || 'about:blank'" class="absolute left-2.5 top-2.5 w-5 h-5 rounded object-contain opacity-50" @error="$el.style.display='none'" @load="$el.style.display='block'"></div><div class="flex items-center justify-center px-4 rounded-xl cursor-pointer border transition select-none" :class="linkForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-gray-500/20 bg-gray-500/5 text-gray-400'" @click="linkForm.isPrivate = !linkForm.isPrivate" title="隐私模式"><i class="fa-solid" :class="linkForm.isPrivate ? 'fa-lock' : 'fa-lock-open'"></i></div></div>
+                <div class="flex gap-3"><div class="flex-1 relative"><input type="text" x-model="linkForm.iconUrl" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="图标 URL" class="search-input w-full p-3 pl-9 rounded-xl text-sm"><img :src="linkForm.iconUrl || 'about:blank'" class="absolute left-2.5 top-2.5 w-5 h-5 rounded object-contain opacity-50" @error="$el.style.display='none'" @load="$el.style.display='block'"></div><div class="flex items-center justify-center px-4 rounded-xl cursor-pointer border transition select-none" :class="linkForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-gray-500/20 bg-gray-500/5 text-gray-400'" @click="linkForm.isPrivate = !linkForm.isPrivate" title="隐私模式"><i class="fa-solid" :class="linkForm.isPrivate ? 'fa-lock' : 'fa-lock-open'"></i></div></div>
             </div>
             <div class="mt-8 flex gap-3"><button @click="modals.link = false" class="flex-1 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 transition font-medium" style="color: var(--text-secondary)">取消</button><button @click="saveLink()" class="flex-1 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg shadow-indigo-500/20">保存</button></div>
         </div>
@@ -595,7 +611,7 @@ const HTML_TEMPLATE = (context) => `
         <div class="glass-panel p-6 rounded-2xl w-full max-w-sm" style="background: var(--modal-bg)">
             <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)" x-text="groupForm.id ? '重构区域' : '开拓新区域'"></h3>
             <div class="space-y-4 mb-6">
-                <input type="text" x-model="groupForm.name" placeholder="区域名称" class="search-input w-full p-3.5 rounded-xl font-bold text-center" @keydown.enter="saveGroup()">
+                <input type="text" x-model="groupForm.name" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="区域名称" class="search-input w-full p-3.5 rounded-xl font-bold text-center" @keydown.enter="saveGroup()">
                 <div @click="groupForm.isPrivate = !groupForm.isPrivate" class="p-3 rounded-xl border flex items-center gap-3 cursor-pointer transition select-none" :class="groupForm.isPrivate ? 'border-amber-500/50 bg-amber-500/10' : 'border-gray-500/20 bg-gray-500/5'"><div class="w-5 h-5 rounded-full border flex items-center justify-center" :class="groupForm.isPrivate ? 'bg-amber-500 border-amber-500 text-black' : 'border-gray-500 text-transparent'"><i class="fa-solid fa-check text-[10px]"></i></div><span class="text-sm font-medium" :class="groupForm.isPrivate ? 'text-amber-500' : 'text-gray-500'">设为私有 (隐形模式)</span></div>
             </div>
             <div class="flex gap-3"><button @click="deleteGroup()" x-show="groupForm.id" class="px-4 py-3 rounded-xl bg-red-500/10 text-red-500 hover:bg-red-500 hover:text-white transition"><i class="fa-solid fa-trash"></i></button><div class="flex-1"></div><button @click="modals.group = false" class="px-5 py-3 rounded-xl bg-gray-500/10 hover:bg-gray-500/20 transition" style="color: var(--text-secondary)">取消</button><button @click="saveGroup()" class="px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-lg">确认</button></div>
@@ -611,7 +627,7 @@ const HTML_TEMPLATE = (context) => `
          「安全」分类里有 Secret Key 密码框，常驻 DOM 会再次触发浏览器自动填充。 -->
     <template x-if="modals.settings">
     <div role="dialog" aria-modal="true" aria-label="系统设置" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="modals.settings = false">
-        <div class="glass-panel rounded-2xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden" style="background: var(--modal-bg)">
+        <div class="glass-panel rounded-2xl w-full max-w-2xl h-[640px] max-h-[88vh] flex flex-col overflow-hidden" style="background: var(--modal-bg)">
             <div class="flex items-start justify-between gap-4 px-5 sm:px-6 pt-5 pb-4 border-b shrink-0" style="border-color: var(--glass-border)">
                 <div class="min-w-0">
                     <h3 class="text-lg font-bold" style="color: var(--text-primary)">系统设置</h3>
@@ -638,7 +654,7 @@ const HTML_TEMPLATE = (context) => `
                         <button @click="settings.bgType = 'bing'" class="flex-1 py-2 rounded-lg text-xs font-medium transition border" :class="settings.bgType === 'bing' ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-gray-500/20 hover:bg-gray-500/10'" style="color: var(--text-secondary)">Bing Image</button>
                         <button @click="settings.bgType = 'custom'" class="flex-1 py-2 rounded-lg text-xs font-medium transition border" :class="settings.bgType === 'custom' ? 'bg-indigo-600 border-indigo-600 text-white' : 'border-gray-500/20 hover:bg-gray-500/10'" style="color: var(--text-secondary)">Custom URL</button>
                     </div>
-                    <input x-show="settings.bgType === 'custom'" type="text" x-model="settings.customBg" autocomplete="off" spellcheck="false" placeholder="Image or Video (.mp4) URL" class="search-input w-full p-2.5 rounded-lg text-xs">
+                    <input x-show="settings.bgType === 'custom'" type="text" x-model="settings.customBg" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="Image or Video (.mp4) URL" class="search-input w-full p-2.5 rounded-lg text-xs">
                 </div>
                 <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
                     <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">视觉 & 布局</label>
@@ -675,7 +691,7 @@ const HTML_TEMPLATE = (context) => `
                     </div>
                     <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
                         <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">自定义搜索引擎</label>
-                    <input type="text" x-model="settings.customSearchUrl" autocomplete="off" spellcheck="false" placeholder="https://www.example.com/search?q=" class="search-input w-full p-2.5 rounded-lg text-xs mb-2">
+                    <input type="text" x-model="settings.customSearchUrl" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" placeholder="https://www.example.com/search?q=" class="search-input w-full p-2.5 rounded-lg text-xs mb-2">
                     <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">填写搜索地址前缀，关键词会自动拼接在末尾。在顶部搜索栏选择「自定义」引擎后生效。</p>
                 </div>
                 </div>
@@ -704,14 +720,14 @@ const HTML_TEMPLATE = (context) => `
                     <div class="space-y-3">
                         <div>
                             <div class="flex justify-between text-xs mb-1.5" style="color: var(--text-secondary)"><span>Site Key</span><span x-show="ts.siteKeySet" class="font-mono" x-text="ts.siteKeyMasked"></span></div>
-                            <input type="text" x-model="ts.form.siteKey" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore :placeholder="ts.siteKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
+                            <input type="text" x-model="ts.form.siteKey" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" :placeholder="ts.siteKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
                         </div>
                         <div>
                             <div class="flex justify-between text-xs mb-1.5" style="color: var(--text-secondary)"><span>Secret Key</span><span x-show="ts.secretKeySet" class="font-mono" x-text="ts.secretKeyMasked"></span></div>
                             <!-- autocomplete="new-password" 明确告诉浏览器「这是一个新密钥，不是登录口令」：
                                  既不会被保存的账号自动填充，也不会触发「是否保存密码」的提示条。
                                  配合三个密码管理器的忽略标记，避免它们往这里塞自动填充图标。 -->
-                            <input type="password" x-model="ts.form.secretKey" autocomplete="new-password" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore :placeholder="ts.secretKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
+                            <input type="password" x-model="ts.form.secretKey" autocomplete="new-password" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" :placeholder="ts.secretKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
                         </div>
                         <div class="flex items-center justify-between">
                             <span class="text-xs" style="color: var(--text-secondary)">容错模式</span>
@@ -811,6 +827,8 @@ const HTML_TEMPLATE = (context) => `
                 groupSortableInstance: null, 
                 saveDebounceTimer: null, 
                 saveSeq: 0,
+                // 搜索框防自动填充运行时状态：_searchTyped 表示用户已真正开始输入，_scrubSearch 为清理函数
+                _searchTyped: false, _scrubSearch: null,
                 // 每个网格的「渲染版本号」。正常排序后不需要动它；
                 // 仅当检测到 Alpine x-for 的重排结果与真实 DOM 不一致时自增，
                 // 让该网格的 x-for key 全部失效并整块重建，保证顺序 100% 正确。
@@ -845,32 +863,55 @@ const HTML_TEMPLATE = (context) => `
                     if(params.get('action') === 'search') setTimeout(() => this.$refs.searchInput.focus(), 500);
                     if(params.get('action') === 'memo') setTimeout(() => { if(this.isLoggedIn) this.modals.memo = true; else this.showToast('请先登录使用便签', 'error'); }, 500);
 
-                    // 🟢 兜底防自动填充（v22.7）
-                    // 根因已经在弹窗那边解决掉了：登录框改成 <template x-if> 按需渲染，
+                    // 🟢 兜底防自动填充（v22.7 初版 → v22.11.1 加固）
+                    // 根因已经在弹窗那边解决掉了：登录框 / 设置面板都改成 <template x-if> 按需渲染，
                     // 页面常驻 DOM 里不再有 <input type="password">，浏览器（Chrome 密码管理器）
                     // 就失去了「找用户名框去填」的入口。
-                    // 但个别浏览器 / 密码管理器会在页面稳定之后才灌值，绕过上面那一堆静态属性
-                    // （autocomplete=off / data-lpignore / data-1p-ignore ...）的防护，所以这里再补一道
-                    // 运行时保险：在用户真正动手操作搜索框之前，只要它出现非空内容，就一律判定为
-                    // 自动填充并抹掉（连同 Alpine 状态一起复位，避免 x-model 把脏值带进筛选逻辑）。
+                    // 但个别浏览器 / 密码管理器 / 扩展会在页面稳定之后才灌值（甚至聚焦瞬间才灌），
+                    // 绕过静态属性（autocomplete=off / data-lpignore / data-1p-ignore ...）的防护，
+                    // 所以这里再补一道运行时保险：只要搜索框在「用户真正开始输入」之前出现非空内容，
+                    // 就一律判定为自动填充并抹掉（连同 Alpine 状态一起复位，避免 x-model 把脏值带进筛选）。
+                    // 判定「用户输入」只认真正产生内容的动作：按键、粘贴、输入法组合、拖入、用户 beforeinput；
+                    // 单纯点击 / 聚焦不算 —— 密码管理器在聚焦瞬间灌进来的值同样会被抹掉。
                     // 注意：登录框里的账号密码不做同样处理 —— 那是用户主动打开弹窗时
                     // 浏览器替他填的，属于正常便利功能；弹窗关闭后 DOM 整体销毁，不会残留。
-                    let searchTouched = false;
+                    this._searchTyped = false;
                     const searchEl = this.$refs.searchInput;
                     if (searchEl) {
-                        const markTouched = () => { searchTouched = true; };
-                        ['keydown', 'keypress', 'paste', 'compositionstart', 'pointerdown', 'touchstart'].forEach(ev =>
-                            searchEl.addEventListener(ev, markTouched, { passive: true }));
+                        const markTyped = () => { this._searchTyped = true; };
+                        searchEl.addEventListener('keydown', (e) => {
+                            if (!e) return;
+                            if (e.isComposing || e.keyCode === 229 || (typeof e.key === 'string' && e.key.length === 1) || e.key === 'Backspace' || e.key === 'Delete') markTyped();
+                        }, { passive: true });
+                        ['paste', 'compositionstart', 'drop'].forEach(ev => searchEl.addEventListener(ev, markTyped, { passive: true }));
+                        // Chrome 自动填充派发的 input 事件 inputType 是 insertReplacementText，不能算用户输入
+                        searchEl.addEventListener('beforeinput', (e) => { if (e && e.inputType !== 'insertReplacementText') markTyped(); }, { passive: true });
+
                         const scrubSearch = () => {
-                            if (searchTouched) return;
+                            if (this._searchTyped) return false;
                             const el = this.$refs.searchInput;
-                            if (!el) return;
-                            if (el.value || this.search) { el.value = ''; this.search = ''; this.updateSortableState(); }
+                            if (!el) return false;
+                            let cleared = false;
+                            if (el.value) { el.value = ''; cleared = true; }
+                            if (this.search) { this.search = ''; cleared = true; }
+                            if (cleared) this.updateSortableState();
+                            return cleared;
                         };
-                        // 多个时间点轮询 + load / pageshow（bfcache 回退时也会重新触发）
+                        this._scrubSearch = scrubSearch;
+                        // 自动填充通常会派发 input / change：当场抹掉，避免筛选结果闪一下
+                        searchEl.addEventListener('input', scrubSearch);
+                        searchEl.addEventListener('change', scrubSearch);
+                        // 只改 value 不发事件的实现：多时间点轮询 + 持续守护
                         [200, 800, 2000].forEach(t => setTimeout(scrubSearch, t));
                         window.addEventListener('load', scrubSearch);
                         window.addEventListener('pageshow', scrubSearch);
+                        window.addEventListener('focus', scrubSearch);
+                        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scrubSearch(); });
+                        const guardStart = Date.now();
+                        const guardTimer = setInterval(() => {
+                            if (this._searchTyped || Date.now() - guardStart > 60000) { clearInterval(guardTimer); return; }
+                            scrubSearch();
+                        }, 400);
                     }
 
                     this.$nextTick(() => { this.initGroupSortable(); this.updateSortableState(); this.status.loading = false; });
@@ -964,7 +1005,11 @@ const HTML_TEMPLATE = (context) => `
 
                 startZenTimer() { if (this.zenMode || this.search) return; this.clearZenTimer(); this.zenTimer = setTimeout(() => { if (!this.zenMode && !this.search && document.activeElement === this.$refs.searchInput) { this.zenMode = true; } }, 3000); },
                 clearZenTimer() { if (this.zenTimer) { clearTimeout(this.zenTimer); this.zenTimer = null; } },
-                onSearchInput() { this.clearZenTimer(); this.updateSortableState(); },
+                onSearchInput() {
+                    // 用户尚未真正输入却出现内容（自动填充派发的 input）：立刻抹掉，不进入筛选
+                    if (!this._searchTyped && typeof this._scrubSearch === 'function' && this._scrubSearch()) return;
+                    this.clearZenTimer(); this.updateSortableState();
+                },
 
                 setEngine(val) { this.settings.engine = val; this.saveSettings(); },
 
