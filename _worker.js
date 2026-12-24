@@ -1,5 +1,24 @@
 /**
- * Cloudflare Worker Navigation Site v22.10.0 (Categorized Settings Edition)
+ * Cloudflare Worker Navigation Site v22.11.0 (Password & Reliability Edition)
+ *
+ * Changelog (v22.11 Password & Reliability Edition):
+ * - [FEAT] 新增 POST /api/password：校验当前密码后以 PBKDF2 重写凭据，并吊销除当前会话外的
+ *          全部会话；接入登录限流（同一 IP 失败计入锁定）。设置面板「安全」分类新增「登录密码」卡片。
+ * - [SEC] 所有 JSON 接口统一走 readJsonObject()：请求体为 null / 数组 / 非对象时返回 400，
+ *          不再因 body.siteKey 之类的属性访问抛出 500。
+ * - [SEC] /api/data 写入体积改为按 UTF-8 字节计算（原按字符串长度，中文可放大 3 倍），
+ *          并校验 groups 必须为数组、settings 必须为对象；GET 遇到损坏的 R2 JSON 时回退为空数据。
+ * - [SEC] verifyCreds 在用户名不匹配 / 无记录时也执行一次等成本 PBKDF2，降低通过响应耗时
+ *          枚举用户名的可能；SSRF 规则补充 .localdomain / .svc / .cluster.local / 192.88.99.0/24。
+ * - [SEC] /api/meta 限制 URL 长度 ≤ 2048；图标地址最终只接受 http/https；
+ *          safeFetch 跳转时主动取消上一跳响应体，避免连接堆积。
+ * - [SEC] 全部响应补充 Permissions-Policy，HTML 与 API 补充 HSTS；404 也带 no-store/nosniff。
+ * - [FIX] 前端保存失败不再静默丢数据：失败时保持「待保存」并提示，恢复在线 / 回到页面自动重试；
+ *          用保存序号避免旧请求回包把新改动误标为已保存。
+ * - [FIX] 链接地址统一经 normalizeUrl() 白名单（仅 http/https）：打开、保存、备份恢复都生效，
+ *          阻断 javascript: / data: 等协议；自定义背景地址同样校验。
+ * - [FEAT] 恢复备份前增加二次确认并统计跳过的无效链接；弹窗补充 role="dialog" / aria-modal。
+ * - [SYNC] 版本号升级为 22.11.0，自测扩充至覆盖上述改动。
  *
  * Changelog (v22.10 Categorized Settings Edition):
  * - [UI]  系统设置面板改为分类布局：顶部分段标签切换「外观 / 搜索 / 安全 / 数据」四个分类，
@@ -178,7 +197,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.10.0";
+const APP_VERSION = "22.11.0";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -370,7 +389,7 @@ const HTML_TEMPLATE = (context) => `
 </head>
 <body x-data="app()" :class="{ 'light-theme': theme === 'light', 'editing': editMode }" @click="closeMenu()" @keydown.window="handleKeydown($event)" @contextmenu.prevent>
 
-    <template x-if="isVideoBg"><video autoplay loop muted playsinline class="bg-video" :src="settings.customBg" :style="\`filter: blur(\${settings.blur}px) brightness(\${theme === 'light' ? 1.05 : 0.6}); opacity: \${theme === 'light' && !settings.showBgInLight ? 0 : 1}\`"></video></template>
+    <template x-if="isVideoBg"><video autoplay loop muted playsinline class="bg-video" :src="safeCustomBg" :style="\`filter: blur(\${settings.blur}px) brightness(\${theme === 'light' ? 1.05 : 0.6}); opacity: \${theme === 'light' && !settings.showBgInLight ? 0 : 1}\`"></video></template>
     <template x-if="!isVideoBg"><div class="bg-layer" :style="\`background-image: url('\${bgUrl}'); filter: blur(\${settings.blur}px) brightness(\${theme === 'light' ? 1.05 : 0.6}); opacity: \${theme === 'light' && !settings.showBgInLight ? 0 : 1}\`"></div></template>
 
     <div x-show="zenMode" @click="zenMode = false" x-transition.opacity class="fixed inset-0 z-[5] cursor-zoom-out"></div>
@@ -488,7 +507,7 @@ const HTML_TEMPLATE = (context) => `
         <div class="menu-item danger" @click="deleteLink(menu.targetLink?.id, menu.targetGroupId)"><i class="fa-solid fa-trash w-4 opacity-60"></i> 移除</div>
     </div>
 
-    <div x-show="modals.memo" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.memo = false">
+    <div x-show="modals.memo" role="dialog" aria-modal="true" aria-label="快速便签" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.memo = false">
         <div class="glass-panel p-6 rounded-2xl w-full max-w-lg h-[60vh] flex flex-col" style="background: var(--modal-bg)">
             <div class="flex justify-between items-center mb-4"><h3 class="text-lg font-bold flex items-center gap-2" style="color: var(--text-primary)"><i class="fa-solid fa-note-sticky text-yellow-400"></i> 快速便签</h3><div class="text-xs opacity-50" x-text="status.saving ? '保存中...' : '自动保存'"></div></div>
             <textarea x-model="settings.memo" @input.debounce.1000ms="saveSettings()" class="memo-area w-full flex-1 text-base p-4 rounded-xl bg-gray-500/5 text-white/90" placeholder="写下你的想法..."></textarea>
@@ -510,7 +529,7 @@ const HTML_TEMPLATE = (context) => `
          弹窗开了又立刻被关掉，表现就是「点击登录按钮没有反应」。
          @click.self 只认「点到遮罩本身」，不注册任何全局监听，从根上避开这个时序陷阱。 -->
     <template x-if="modals.login">
-        <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="!needsSetup && closeLogin()">
+        <div role="dialog" aria-modal="true" :aria-label="needsSetup ? '初始化管理员' : '登录'" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="!needsSetup && closeLogin()">
             <div class="glass-panel auth-card rounded-3xl w-full max-w-[360px] relative overflow-hidden" style="background: var(--modal-bg)">
                 <div class="auth-glow"></div>
                 <div class="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-indigo-500 to-purple-500"></div>
@@ -558,7 +577,7 @@ const HTML_TEMPLATE = (context) => `
         </div>
     </template>
 
-    <div x-show="modals.link" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.link = false">
+    <div x-show="modals.link" role="dialog" aria-modal="true" aria-label="编辑链接" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.link = false">
         <div class="glass-panel p-6 rounded-2xl w-full max-w-md relative" style="background: var(--modal-bg)">
             <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)" x-text="linkForm.id ? '编辑信标' : '新建信标'"></h3>
             <div class="space-y-4">
@@ -572,7 +591,7 @@ const HTML_TEMPLATE = (context) => `
         </div>
     </div>
 
-    <div x-show="modals.group" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.group = false">
+    <div x-show="modals.group" role="dialog" aria-modal="true" aria-label="编辑分组" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.group = false">
         <div class="glass-panel p-6 rounded-2xl w-full max-w-sm" style="background: var(--modal-bg)">
             <h3 class="text-lg font-bold mb-6" style="color: var(--text-primary)" x-text="groupForm.id ? '重构区域' : '开拓新区域'"></h3>
             <div class="space-y-4 mb-6">
@@ -591,7 +610,7 @@ const HTML_TEMPLATE = (context) => `
          整个设置面板仍必须保持 <template x-if="modals.settings"> 按需渲染（不能退回 x-show）：
          「安全」分类里有 Secret Key 密码框，常驻 DOM 会再次触发浏览器自动填充。 -->
     <template x-if="modals.settings">
-    <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="modals.settings = false">
+    <div role="dialog" aria-modal="true" aria-label="系统设置" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 modal-pop" @click.self="modals.settings = false">
         <div class="glass-panel rounded-2xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden" style="background: var(--modal-bg)">
             <div class="flex items-start justify-between gap-4 px-5 sm:px-6 pt-5 pb-4 border-b shrink-0" style="border-color: var(--glass-border)">
                 <div class="min-w-0">
@@ -660,8 +679,23 @@ const HTML_TEMPLATE = (context) => `
                     <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">填写搜索地址前缀，关键词会自动拼接在末尾。在顶部搜索栏选择「自定义」引擎后生效。</p>
                 </div>
                 </div>
-                <!-- 安全：人机验证 (Turnstile) -->
+                <!-- 安全：登录密码 + 人机验证 (Turnstile) -->
                 <div x-show="settingsTab === 'security'" class="space-y-4">
+                    <!-- 登录密码（v22.11）：修改后其他设备上的会话被吊销，当前会话保留 -->
+                    <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
+                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">登录密码</label>
+                        <div class="space-y-3">
+                            <input type="password" x-model="pwdForm.current" autocomplete="current-password" aria-label="当前密码" placeholder="当前密码" class="search-input w-full p-2.5 rounded-lg text-xs">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <input type="password" x-model="pwdForm.next" autocomplete="new-password" aria-label="新密码" placeholder="新密码（至少 8 位）" class="search-input w-full p-2.5 rounded-lg text-xs">
+                                <input type="password" x-model="pwdForm.confirm" autocomplete="new-password" aria-label="确认新密码" placeholder="确认新密码" class="search-input w-full p-2.5 rounded-lg text-xs" @keydown.enter="changePassword()">
+                            </div>
+                            <div class="flex items-center justify-between gap-3">
+                                <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">修改成功后，其他设备上的登录会被强制注销，当前设备保持登录。</p>
+                                <button type="button" @click="changePassword()" :disabled="pwdSaving" class="shrink-0 px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition disabled:opacity-60 disabled:cursor-not-allowed"><i x-show="pwdSaving" class="fa-solid fa-circle-notch fa-spin mr-1"></i>更新密码</button>
+                            </div>
+                        </div>
+                    </div>
                     <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
                     <div class="flex items-center justify-between mb-3">
                         <label class="text-xs font-bold uppercase tracking-wider opacity-50" style="color: var(--text-secondary)">人机验证 (Turnstile)</label>
@@ -718,7 +752,7 @@ const HTML_TEMPLATE = (context) => `
     </div>
     </template>
 
-    <div x-show="confirmBox.show" class="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="confirmBox.show = false">
+    <div x-show="confirmBox.show" role="dialog" aria-modal="true" aria-label="确认操作" class="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="confirmBox.show = false">
         <div class="glass-panel p-6 rounded-2xl w-full max-w-sm" style="background: var(--modal-bg)">
             <div class="flex items-start gap-3 mb-5">
                 <div class="w-9 h-9 rounded-full flex items-center justify-center shrink-0" :class="confirmBox.danger ? 'bg-red-500/15 text-red-500' : 'bg-indigo-500/15 text-indigo-400'"><i class="fa-solid" :class="confirmBox.danger ? 'fa-triangle-exclamation' : 'fa-circle-question'"></i></div>
@@ -759,6 +793,8 @@ const HTML_TEMPLATE = (context) => `
                 tsWarning: (function () { try { return sessionStorage.getItem('nexus_ts_warning') || ''; } catch (e) { return ''; } })(),
                 ts: { form: { siteKey: '', secretKey: '', mode: 'strict' }, siteKeySet: false, secretKeySet: false, siteKeyMasked: '', secretKeyMasked: '', source: 'none', enabled: false, emergencyOff: false, result: '', resultOk: true, badgeText: '未配置', badgeClass: 'border-gray-500/30 text-gray-400' },
                 settings: { bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75, memo: '' },
+                // 🟢 修改密码表单（v22.11）：只在设置面板打开时渲染，关闭即清空
+                pwdForm: { current: '', next: '', confirm: '' }, pwdSaving: false,
                 engines: [
                     { name: 'Google', val: 'google', icon: 'fa-brands fa-google', url: 'https://www.google.com/search?q=' },
                     { name: 'Bing', val: 'bing', icon: 'fa-brands fa-microsoft', url: 'https://www.bing.com/search?q=' },
@@ -774,6 +810,7 @@ const HTML_TEMPLATE = (context) => `
                 sortableInstances: [], 
                 groupSortableInstance: null, 
                 saveDebounceTimer: null, 
+                saveSeq: 0,
                 // 每个网格的「渲染版本号」。正常排序后不需要动它；
                 // 仅当检测到 Alpine x-for 的重排结果与真实 DOM 不一致时自增，
                 // 让该网格的 x-for key 全部失效并整块重建，保证顺序 100% 正确。
@@ -783,16 +820,20 @@ const HTML_TEMPLATE = (context) => `
                     // 未登录用户的设置保存在本地，先加载再被服务端设置覆盖（仅登录态）
                     try { const s = JSON.parse(localStorage.getItem('nexus_settings') || 'null'); if (s && typeof s === 'object') this.settings = { ...this.settings, ...s }; } catch(e) {}
                     setInterval(() => { const now = new Date(); this.timeStr = now.toLocaleDateString() + ' ' + now.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }, 1000);
+                    // 首次加载就把 theme-color 同步成当前主题（此前只在手动切换时更新）
+                    try { const m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute('content', this.theme === 'light' ? '#f8fafc' : '#0f172a'); } catch(e) {}
                     this.fetchWeather(); 
                     await Promise.all([this.checkStatus(), this.syncData('GET')]);
                     if(this.token) await this.verifyToken();
                     this.updateCSSVars(); 
                     
                     document.addEventListener('visibilitychange', () => {
-                        if (document.visibilityState === 'visible' && this.isLoggedIn && !this.status.pending && !this.status.saving) {
-                            this.syncData('GET');
-                        }
+                        if (document.visibilityState !== 'visible' || !this.isLoggedIn) return;
+                        if (this.status.pending && !this.status.saving) { this.saveAll(); return; }
+                        if (!this.status.pending && !this.status.saving) this.syncData('GET');
                     });
+                    // 断网恢复后自动补发尚未保存的更改
+                    window.addEventListener('online', () => { if (this.isLoggedIn && this.status.pending && !this.status.saving) this.saveAll(); });
 
                     window.addEventListener('beforeunload', (e) => {
                         if(this.status.pending || this.status.saving) {
@@ -838,20 +879,52 @@ const HTML_TEMPLATE = (context) => `
                 // 🟢 AUTO-SANITIZER: Fixes legacy corrupt data automatically
                 sanitizeData(groups) {
                     let changed = false;
-                    const idSet = new Set();
+                    const idSet = new Set(), gidSet = new Set();
                     if (!Array.isArray(groups)) return;
-                    groups.forEach(g => {
-                        if(!g.id) { g.id = 'g_'+Math.random().toString(36).substr(2,9); changed=true; }
-                        if(!Array.isArray(g.items)) { g.items = []; changed = true; }
-                        g.items.forEach(i => {
-                            if(!i.id || idSet.has(i.id)) {
-                                i.id = 'link_'+Math.random().toString(36).substr(2,9);
+                    for (let gi = groups.length - 1; gi >= 0; gi--) {
+                        const g = groups[gi];
+                        if (!g || typeof g !== 'object') { groups.splice(gi, 1); changed = true; continue; }
+                        if (!g.id || gidSet.has(String(g.id))) { g.id = 'g_' + Math.random().toString(36).substr(2, 9); changed = true; }
+                        gidSet.add(String(g.id));
+                        if (!Array.isArray(g.items)) { g.items = []; changed = true; }
+                        for (let ii = g.items.length - 1; ii >= 0; ii--) {
+                            const i = g.items[ii];
+                            if (!i || typeof i !== 'object') { g.items.splice(ii, 1); changed = true; continue; }
+                            if (!i.id || idSet.has(String(i.id))) {
+                                i.id = 'link_' + Math.random().toString(36).substr(2, 9);
                                 changed = true;
                             }
-                            idSet.add(i.id);
+                            idSet.add(String(i.id));
+                        }
+                    }
+                    if (changed) { console.log('Data sanitized (fixed IDs)'); this.saveAll(); }
+                },
+
+                // 🟢 链接白名单（v22.11）：只接受 http/https，阻断 javascript: / data: 等协议。
+                //    host:port 形式（如 localhost:3000）按缺省 https 处理；其它带协议头的地址一律拒绝。
+                normalizeUrl(raw) {
+                    let s = String(raw == null ? '' : raw).trim();
+                    if (!s) return '';
+                    if (!/^[a-z][a-z0-9+.-]*:\\/\\//i.test(s)) {
+                        if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[^\\/:]+:\\d+([\\/?#]|$)/.test(s)) return '';
+                        s = 'https://' + s;
+                    }
+                    try { const u = new URL(s); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : ''; } catch (e) { return ''; }
+                },
+                // 清理无效 / 非 http(s) 链接，返回被移除的数量
+                sanitizeLinks() {
+                    let dropped = 0;
+                    (this.groups || []).forEach(g => {
+                        if (!g || !Array.isArray(g.items)) return;
+                        g.items = g.items.filter(i => {
+                            if (!i || typeof i !== 'object') { dropped++; return false; }
+                            const u = this.normalizeUrl(i.url);
+                            if (!u) { dropped++; return false; }
+                            i.url = u;
+                            return true;
                         });
                     });
-                    if(changed) { console.log('Data sanitized (fixed IDs)'); this.saveAll(); }
+                    return dropped;
                 },
 
                 handleKeydown(e) {
@@ -946,8 +1019,14 @@ const HTML_TEMPLATE = (context) => `
                     }).filter(g => g.items.length > 0);
                 },
                 get searchHint() { return (this.search || '').trim() ? '没有匹配的结果，按回车可去搜索引擎查找' : '你的数字宇宙空空如也'; },
-                get bgUrl() { if (this.settings.bgType === 'custom' && this.settings.customBg && !this.isVideoBg) return this.settings.customBg; return 'https://bing.biturl.top/?resolution=1920&format=image&index=0&mkt=zh-CN'; },
-                get isVideoBg() { return this.settings.bgType === 'custom' && !!this.settings.customBg && /\\.(mp4|webm|ogg|mov)(\\?.*)?$/i.test(this.settings.customBg); },
+                get safeCustomBg() { return this.normalizeUrl(this.settings.customBg); },
+                get bgUrl() {
+                    const custom = this.safeCustomBg;
+                    // 自定义地址只接受 http/https；写入 CSS url('...') 前转义引号/括号，避免样式注入
+                    if (this.settings.bgType === 'custom' && custom && !this.isVideoBg) return custom.replace(/['"()]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+                    return 'https://bing.biturl.top/?resolution=1920&format=image&index=0&mkt=zh-CN';
+                },
+                get isVideoBg() { return this.settings.bgType === 'custom' && !!this.safeCustomBg && /\\.(mp4|webm|ogg|mov)(\\?.*)?$/i.test(this.safeCustomBg); },
                 getSearchPlaceholder() {
                     const e = this.engines.find(x => x.val === this.settings.engine) || this.engines[0];
                     if (e.val === 'custom') return this.settings.customSearchUrl ? '使用自定义引擎搜索...' : '请先在「系统设置」填写自定义搜索地址';
@@ -1102,19 +1181,21 @@ const HTML_TEMPLATE = (context) => `
                 async deleteLink(linkId, groupId) { this.askConfirm('删除后不可恢复，确定移除该链接？', async () => { const group = this.groups.find(g => String(g.id) === String(groupId)); if(group) { group.items = group.items.filter(i => String(i.id) !== String(linkId)); await this.saveAll(); this.modals.link = false; this.closeMenu(); this.showToast('已删除'); } }, { okText: '移除' }); },
 
                 openLinkModal(groupId = null) { const defaultGroup = groupId || (this.groups.length > 0 ? this.groups[0].id : null); if(!defaultGroup && !groupId) return this.showToast('请先创建分组', 'error'); this.linkForm = { id: null, groupId: defaultGroup, title: '', url: '', desc: '', iconUrl: '', isPrivate: false }; this.modals.link = true; },
-                async fetchMetadata() { if(!this.linkForm.url || this.linkForm.title || this.status.fetchingMeta) return; if (!this.linkForm.url.startsWith('http')) this.linkForm.url = 'https://' + this.linkForm.url; this.status.fetchingMeta = true; try { const res = await fetch('/api/meta?url=' + encodeURIComponent(this.linkForm.url), { headers: this.token ? { 'Authorization': this.token } : {} }); if(res.status === 401) { this.showToast('登录已过期，请重新登录', 'error'); } else if(res.ok) { const data = await res.json(); if(data.title) this.linkForm.title = data.title; if(data.description && !this.linkForm.desc) this.linkForm.desc = data.description.substring(0, 50); if(!this.linkForm.iconUrl) this.linkForm.iconUrl = data.icon || \`https://icons.duckduckgo.com/ip3/\${new URL(this.linkForm.url).hostname}.ico\`; } } catch(e) {} this.status.fetchingMeta = false; },
+                async fetchMetadata() { if(!this.linkForm.url || this.linkForm.title || this.status.fetchingMeta) return; const u = this.normalizeUrl(this.linkForm.url); if (!u) return; this.linkForm.url = u; this.status.fetchingMeta = true; try { const res = await fetch('/api/meta?url=' + encodeURIComponent(this.linkForm.url), { headers: this.token ? { 'Authorization': this.token } : {} }); if(res.status === 401) { this.showToast('登录已过期，请重新登录', 'error'); } else if(res.ok) { const data = await res.json(); if(data.title) this.linkForm.title = data.title; if(data.description && !this.linkForm.desc) this.linkForm.desc = data.description.substring(0, 50); if(!this.linkForm.iconUrl) this.linkForm.iconUrl = data.icon || \`https://icons.duckduckgo.com/ip3/\${new URL(this.linkForm.url).hostname}.ico\`; } } catch(e) {} this.status.fetchingMeta = false; },
                 
                 // 🟢 FIXED: In-Place Edit
                 saveLink() { 
                     if(!this.linkForm.url) return this.showToast('请填写网址', 'error');
-                    if(!this.linkForm.url.startsWith('http')) this.linkForm.url = 'https://' + this.linkForm.url;
-                    let fallbackTitle = this.linkForm.url;
-                    try { fallbackTitle = new URL(this.linkForm.url).hostname; } catch(e) { this.showToast('网址格式不正确', 'error'); return; }
+                    const url = this.normalizeUrl(this.linkForm.url);
+                    if (!url) return this.showToast('网址格式不正确（仅支持 http/https）', 'error');
+                    this.linkForm.url = url;
+                    let fallbackTitle = url;
+                    try { fallbackTitle = new URL(url).hostname; } catch(e) { return this.showToast('网址格式不正确', 'error'); }
                     
                     const newItem = {
-                        id: this.linkForm.id || Date.now().toString(),
+                        id: this.linkForm.id || ('link_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 5)),
                         title: this.linkForm.title || fallbackTitle,
-                        url: this.linkForm.url,
+                        url: url,
                         desc: this.linkForm.desc,
                         iconUrl: this.linkForm.iconUrl,
                         isPrivate: this.linkForm.isPrivate
@@ -1136,11 +1217,13 @@ const HTML_TEMPLATE = (context) => `
                         }
                         if (!processed) {
                             const targetGroup = this.groups.find(g => String(g.id) === String(this.linkForm.groupId));
-                            if (targetGroup) targetGroup.items.push(newItem);
+                            if (!targetGroup) return this.showToast('目标分组不存在，请重新选择', 'error');
+                            targetGroup.items.push(newItem);
                         }
                     } else {
                         const targetGroup = this.groups.find(g => String(g.id) === String(this.linkForm.groupId));
-                        if (targetGroup) targetGroup.items.push(newItem);
+                        if (!targetGroup) return this.showToast('目标分组不存在，请重新选择', 'error');
+                        targetGroup.items.push(newItem);
                     }
 
                     this.saveAll();
@@ -1161,11 +1244,38 @@ const HTML_TEMPLATE = (context) => `
                 },
                 deleteGroup() { this.askConfirm('该分组及其中的全部链接都会被删除，且不可恢复。', () => { this.groups = this.groups.filter(x => String(x.id) !== String(this.groupForm.id)); this.saveAll(); this.modals.group = false; this.showToast('分组已删除'); }, { okText: '删除分组' }); },
 
-                async syncData(method, payload = null) { const headers = { 'Content-Type': 'application/json' }; if(this.token) headers['Authorization'] = this.token; if(method === 'POST') this.status.saving = true; try { const res = await fetch('/api/data', { method, headers, body: payload ? JSON.stringify(payload) : null }); if(res.status === 401) { this.logout('登录已过期，请重新登录'); return; } if(method === 'GET') { const data = await res.json(); const raw = Array.isArray(data.data) ? data.data : []; this.groups = (raw.length > 0 && raw[0] && !raw[0].items) ? [{ id: 'default', name: 'Home', isPrivate: false, items: raw }] : raw; 
-                    // 视觉设置以服务端为准：未登录时也应用（管理员设置的背景/布局/外观对访客同样生效）。
-                    // 服务端在匿名请求里已剔除 memo，这里再兜底清一次，避免把上一个登录态残留的便签写进本地缓存。
-                    if(data.settings) { this.settings = { ...this.settings, ...data.settings }; if(!this.token) this.settings.memo = ''; this.updateCSSVars(); this.cacheSettings(); } 
-                    this.sanitizeData(this.groups); } else { this.status.pending = false; } } catch(e) { if(method === 'POST') this.status.pending = true; } finally { this.status.saving = false; } },
+                async syncData(method, payload = null, seq = null) {
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (this.token) headers['Authorization'] = this.token;
+                    if (method === 'POST') this.status.saving = true;
+                    try {
+                        const res = await fetch('/api/data', { method, headers, body: payload ? JSON.stringify(payload) : null });
+                        if (res.status === 401) { this.logout('登录已过期，请重新登录'); return false; }
+                        if (!res.ok) {
+                            if (method === 'POST') {
+                                this.status.pending = true;
+                                this.showToast(res.status === 413 ? '数据过大，保存失败' : '保存失败，更改将在网络恢复后重试', 'error');
+                            }
+                            return false;
+                        }
+                        if (method === 'GET') {
+                            const data = await res.json();
+                            const raw = Array.isArray(data.data) ? data.data : [];
+                            this.groups = (raw.length > 0 && raw[0] && !raw[0].items) ? [{ id: 'default', name: 'Home', isPrivate: false, items: raw }] : raw;
+                            // 视觉设置以服务端为准：未登录时也应用（管理员设置的背景/布局/外观对访客同样生效）。
+                            // 服务端在匿名请求里已剔除 memo，这里再兜底清一次，避免把上一个登录态残留的便签写进本地缓存。
+                            if (data.settings) { this.settings = { ...this.settings, ...data.settings }; if (!this.token) this.settings.memo = ''; this.updateCSSVars(); this.cacheSettings(); }
+                            this.sanitizeData(this.groups);
+                            return true;
+                        }
+                        // 只有「最后一次改动」的保存成功，才清掉待保存标记；旧请求的回包不能覆盖新改动
+                        if (seq === null || seq === this.saveSeq) this.status.pending = false;
+                        return true;
+                    } catch (e) {
+                        if (method === 'POST') { this.status.pending = true; this.showToast('网络异常，更改尚未保存', 'error'); }
+                        return false;
+                    } finally { this.status.saving = false; }
+                },
 
                 // 本地快照：登录态也写一份，这样退出登录后刷新页面仍能按上次的视觉设置先渲染，
                 // 随后 GET /api/data 再用服务端设置覆盖。memo 属私密内容，一律不落地。
@@ -1173,18 +1283,18 @@ const HTML_TEMPLATE = (context) => `
                 
                 saveAll() { 
                     this.cacheSettings();
-                    if(this.isLoggedIn) { 
-                        if (this.saveDebounceTimer) clearTimeout(this.saveDebounceTimer);
-                        this.status.pending = true; 
+                    if(!this.isLoggedIn) return Promise.resolve(true);
+                    if (this.saveDebounceTimer) { clearTimeout(this.saveDebounceTimer); this.saveDebounceTimer = null; }
+                    this.status.pending = true; 
+                    const seq = ++this.saveSeq;
+                    return new Promise((resolve) => {
                         this.saveDebounceTimer = setTimeout(async () => {
-                            await this.syncData('POST', { groups: this.groups, settings: this.settings }); 
-                            this.status.pending = false;
                             this.saveDebounceTimer = null;
-                        }, 500); 
-                    }
-                    // 未登录：设置（主题/背景/布局/引擎等）本地生效，不再报「请先登录」
+                            resolve(await this.syncData('POST', { groups: this.groups, settings: this.settings }, seq));
+                        }, 500);
+                    });
                 }, 
-                async saveSettings() { await this.saveAll(); },
+                async saveSettings() { return this.saveAll(); },
                 async checkStatus() { try { const res = await fetch('/api/status'); this.needsSetup = !(await res.json()).setup; if(this.needsSetup) { this.modals.login = true; await this.refreshTsCfg(); this.ensureTsScript(); this.$nextTick(() => this.renderTurnstile()); } } catch(e) {} },
                 async handleAuth() {
                     this.status.submitting = true;
@@ -1223,7 +1333,7 @@ const HTML_TEMPLATE = (context) => `
                     this.status.submitting = false;
                 },
                 async verifyToken() { const res = await fetch('/api/check', { headers: { 'Authorization': this.token } }); if(!res.ok) this.logout('登录已过期，请重新登录'); else this.isLoggedIn = true; },
-                logout(msg = '已登出') { try { if(this.token) fetch('/api/logout', { method: 'POST', headers: { 'Authorization': this.token } }); } catch(e) {} this.token = null; localStorage.removeItem('nexus_token'); this.isLoggedIn = false; this.editMode = false; this.groups = []; this.syncData('GET'); this.showToast(msg); },
+                logout(msg = '已登出') { try { if(this.token) fetch('/api/logout', { method: 'POST', headers: { 'Authorization': this.token } }); } catch(e) {} this.token = null; localStorage.removeItem('nexus_token'); this.isLoggedIn = false; this.editMode = false; this.groups = []; if (this.saveDebounceTimer) { clearTimeout(this.saveDebounceTimer); this.saveDebounceTimer = null; } this.saveSeq++; this.status.pending = false; this.status.saving = false; this.syncData('GET'); this.showToast(msg); },
 
                 doSearch() {
                     const q = (this.search || '').trim();
@@ -1235,7 +1345,8 @@ const HTML_TEMPLATE = (context) => `
                     if (!base) { this.showToast('请先在「系统设置」填写自定义搜索地址', 'error'); return; }
                     window.open(base + encodeURIComponent(q), '_blank', 'noopener,noreferrer');
                 },
-                getFavicon(url) { try { return \`https://icons.duckduckgo.com/ip3/\${new URL(url).hostname}.ico\`; } catch { return ''; } }, getDomain(url) { try { return new URL(url).hostname; } catch { return ''; } }, openLink(url) { window.open(url, '_blank', 'noopener,noreferrer'); },
+                getFavicon(url) { try { return \`https://icons.duckduckgo.com/ip3/\${new URL(url).hostname}.ico\`; } catch { return ''; } }, getDomain(url) { try { return new URL(url).hostname; } catch { return ''; } },
+                openLink(url) { const u = this.normalizeUrl(url); if (!u) return this.showToast('链接地址无效，仅支持 http/https', 'error'); window.open(u, '_blank', 'noopener,noreferrer'); },
                 fallbackIcon(e, link) { const img = e.target; img.onerror = null; const ch = (String((link && link.title) || '?').trim().charAt(0)) || '?'; img.src = 'https://ui-avatars.com/api/?name=' + encodeURIComponent(ch) + '&background=random&color=fff&rounded=true&size=64'; },
                 showToast(msg, type='success') { this.toast.msg = msg; this.toast.type = type; this.toast.show = true; if (this.toastTimer) clearTimeout(this.toastTimer); this.toastTimer = setTimeout(() => { this.toast.show = false; }, 2500); },
                 askConfirm(message, onOk, opts = {}) { this.confirmBox = { show: true, title: opts.title || '请确认', message, okText: opts.okText || '确认', danger: opts.danger !== false, onOk }; },
@@ -1324,7 +1435,7 @@ const HTML_TEMPLATE = (context) => `
                 dismissTsWarning() { this.tsWarning = ''; try { sessionStorage.removeItem('nexus_ts_warning'); } catch (e) {} },
 
                 // 🟢 Turnstile：设置页配置
-                openSettings() { this.settingsTab = 'appearance'; this.modals.settings = true; this.loadTurnstile(); },
+                openSettings() { this.settingsTab = 'appearance'; this.pwdForm = { current: '', next: '', confirm: '' }; this.modals.settings = true; this.loadTurnstile(); },
                 computeTsBadge() {
                     if (this.ts.emergencyOff) { this.ts.badgeText = '已应急关闭'; this.ts.badgeClass = 'border-red-500/30 text-red-400'; return; }
                     if (this.ts.enabled) { this.ts.badgeText = this.ts.source === 'env' ? '已启用（环境变量）' : '已启用'; this.ts.badgeClass = 'border-emerald-500/30 text-emerald-400'; return; }
@@ -1381,30 +1492,56 @@ const HTML_TEMPLATE = (context) => `
                         this.ts.result = (d.conclusionText || '未知') + '：' + (d.advice || '') + ((d.codes && d.codes.length) ? '（' + d.codes.join(', ') + '）' : '');
                     } catch (e) { this.ts.resultOk = false; this.ts.result = '自检请求失败，请检查网络。'; }
                 },
+                // 🟢 修改登录密码（v22.11）：服务端校验当前密码 → 重写 PBKDF2 凭据 → 吊销其他会话
+                async changePassword() {
+                    const f = this.pwdForm;
+                    const current = f.current || '', next = f.next || '';
+                    if (!current) return this.showToast('请输入当前密码', 'error');
+                    if (next.length < 8) return this.showToast('新密码至少需要 8 位', 'error');
+                    if (next !== (f.confirm || '')) return this.showToast('两次输入的新密码不一致', 'error');
+                    if (next === current) return this.showToast('新密码不能与当前密码相同', 'error');
+                    if (this.pwdSaving) return;
+                    this.pwdSaving = true;
+                    try {
+                        const res = await fetch('/api/password', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': this.token }, body: JSON.stringify({ currentPassword: current, newPassword: next }) });
+                        const d = await res.json().catch(() => ({}));
+                        if (res.status === 401) { this.showToast('登录已过期，请重新登录', 'error'); return; }
+                        if (!res.ok) { this.showToast(d.message || '密码修改失败', 'error'); return; }
+                        this.pwdForm = { current: '', next: '', confirm: '' };
+                        this.showToast(d.revoked ? ('密码已更新，已注销其他 ' + d.revoked + ' 个会话') : '密码已更新');
+                    } catch (e) { this.showToast('网络异常，请稍后重试', 'error'); }
+                    finally { this.pwdSaving = false; }
+                },
                 exportData() { const blob = new Blob([JSON.stringify({ version: 'v${APP_VERSION}', exportedAt: new Date().toISOString(), data: this.groups, settings: this.settings }, null, 2)], {type: "application/json"}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'nexus_backup_' + new Date().toISOString().slice(0, 10) + '.json'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(() => { try { URL.revokeObjectURL(a.href); } catch(e) {} }, 1000); this.showToast('备份已导出'); },
                 resetSettings() { this.askConfirm('将把背景 / 布局 / 外观等设置恢复为默认值（不会删除任何链接），确定继续？', () => { this.settings = { ...this.settings, bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75 }; this.updateCSSVars(); this.saveAll(); this.showToast('已恢复默认设置'); }, { okText: '恢复默认', danger: false }); },
                 
                 // 🟢 FIXED: Prevent browser "Reload site?" prompt by clearing saving status
                 importData(e) { 
-                    const file = e.target.files[0]; 
+                    const file = e.target.files && e.target.files[0]; 
+                    if (e.target && 'value' in e.target) e.target.value = '';   // 允许再次选择同一个文件
                     if (!file) return; 
                     const reader = new FileReader(); 
-                    reader.onload = async (ev) => { 
+                    reader.onload = (ev) => { 
                         let json;
                         try { json = JSON.parse(ev.target.result); } catch { return this.showToast('文件损坏或不是合法 JSON', 'error'); }
                         if (!json || !Array.isArray(json.data)) return this.showToast('备份文件格式不正确（缺少 data 数组）', 'error');
-                        this.groups = json.data; 
-                        if (json.settings && typeof json.settings === 'object') this.settings = { ...this.settings, ...json.settings };
-                        this.sanitizeData(this.groups);
-                        this.updateCSSVars();
-                        await this.saveAll(); 
-                        this.showToast('恢复成功'); 
-                        setTimeout(() => { 
-                            // 清掉未保存状态，避免浏览器弹出「离开站点？」提示
-                            this.status.pending = false; 
-                            this.status.saving = false; 
-                            location.reload(); 
-                        }, 1000); 
+                        // 覆盖前二次确认：恢复会整体替换当前链接与设置
+                        this.askConfirm('恢复会用备份覆盖当前全部链接与设置，且不可撤销（建议先备份当前数据）。确定继续？', async () => {
+                            this.groups = json.data; 
+                            if (json.settings && typeof json.settings === 'object' && !Array.isArray(json.settings)) this.settings = { ...this.settings, ...json.settings };
+                            this.sanitizeData(this.groups);
+                            const dropped = this.sanitizeLinks();
+                            this.updateCSSVars();
+                            const ok = await this.saveAll(); 
+                            if (!ok) { this.showToast('保存失败，已保留当前页面数据，请检查网络后重试', 'error'); return; }
+                            this.showToast(dropped ? ('恢复成功（已跳过 ' + dropped + ' 条无效链接）') : '恢复成功'); 
+                            setTimeout(() => { 
+                                // 清掉未保存状态，避免浏览器弹出「离开站点？」提示
+                                this.status.pending = false; 
+                                this.status.saving = false; 
+                                location.reload(); 
+                            }, 600); 
+                        }, { okText: '覆盖恢复' });
                     }; 
                     reader.readAsText(file); 
                 },
@@ -1488,12 +1625,18 @@ async function makeCreds(username, password) {
     const salt = randomHex(16);
     return { username, algo: PBKDF2_ALGO, iterations: PBKDF2_ITERATIONS, salt, password: await pbkdf2Hash(password, salt) };
 }
+const DUMMY_SALT = '00000000000000000000000000000000';
 /** 校验用户名/口令。成功返回 { username, needsUpgrade }，失败返回 null */
 async function verifyCreds(env, username, password) {
     if (typeof username !== 'string' || typeof password !== 'string' || !password) return null;
     const storedObj = await env.NAV_R2.get('admin_hash');
-    const stored = storedObj ? await storedObj.json() : null;
-    if (!stored || !stored.username || username !== stored.username) return null;
+    let stored = null;
+    if (storedObj) { try { stored = await storedObj.json(); } catch { stored = null; } }
+    if (!stored || !stored.username || username !== stored.username) {
+        // 用户名不匹配时也做一次等成本的 PBKDF2，避免通过响应耗时枚举管理员用户名
+        try { await pbkdf2Hash(password, DUMMY_SALT, PBKDF2_ITERATIONS); } catch { /* 忽略 */ }
+        return null;
+    }
     if (stored.algo === PBKDF2_ALGO) {
         if (!stored.salt || typeof stored.password !== 'string') return null;
         const iterations = Number(stored.iterations) > 0 ? Number(stored.iterations) : PBKDF2_ITERATIONS;
@@ -1509,6 +1652,35 @@ async function revokeSession(env, header) {
         const raw = header.slice(7);
         if (/^[a-f0-9]{64}$/.test(raw)) await env.NAV_R2.delete(await sessionKey(raw));
     }
+}
+
+/** 吊销除当前令牌外的全部会话（修改口令后调用），返回吊销数量 */
+async function revokeOtherSessions(env, keepHeader) {
+    let keepKey = null;
+    if (keepHeader && keepHeader.startsWith('Bearer ')) {
+        const raw = keepHeader.slice(7);
+        if (/^[a-f0-9]{64}$/.test(raw)) keepKey = await sessionKey(raw);
+    }
+    let removed = 0;
+    let cursor;
+    do {
+        const list = await env.NAV_R2.list({ prefix: 'session_', cursor, limit: 500 });
+        for (const o of (list.objects || [])) {
+            if (!o || !o.key || o.key === keepKey) continue;
+            await env.NAV_R2.delete(o.key);
+            removed++;
+        }
+        cursor = list.truncated ? list.cursor : undefined;
+    } while (cursor);
+    return removed;
+}
+
+/** 读取 JSON 请求体并确认是纯对象；非法 JSON / null / 数组一律返回 null，由调用方回 400 */
+async function readJsonObject(request) {
+    try {
+        const body = await request.json();
+        return (body && typeof body === 'object' && !Array.isArray(body)) ? body : null;
+    } catch { return null; }
 }
 
 /** 清理过期的会话与限流计数（R2 没有 TTL，登录成功时顺带做一次；失败不影响登录） */
@@ -1688,7 +1860,8 @@ function isSafeTarget(rawUrl) {
     const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
     if (!host) return false;
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
-        host.endsWith('.internal') || host.endsWith('.home.arpa')) return false;
+        host.endsWith('.localdomain') || host.endsWith('.internal') || host.endsWith('.home.arpa') ||
+        host.endsWith('.svc') || host.endsWith('.cluster.local')) return false;
     if (host.includes(':')) {
         // IPv6：只允许全球单播 2000::/3。::1、::、fc/fd、fe80 以及 IPv4 映射地址
         // （[::ffff:127.0.0.1] 会被 URL 规范化为 ::ffff:7f00:1）全部拦截。
@@ -1706,6 +1879,7 @@ function isSafeTarget(rawUrl) {
         if (a === 198 && (b === 18 || b === 19)) return false;                // 198.18/15
         if (a === 198 && b === 51 && c === 100) return false;                 // TEST-NET-2
         if (a === 203 && b === 0 && c === 113) return false;                  // TEST-NET-3
+        if (a === 192 && b === 88 && c === 99) return false;                  // 已废弃的 6to4 中继
     }
     return true;
 }
@@ -1721,6 +1895,8 @@ async function safeFetch(startUrl, { maxHops = 3, timeoutMs = 4000, headers } = 
             const res = await fetch(current, { headers, redirect: 'manual', signal: controller.signal });
             if (res.status >= 300 && res.status < 400) {
                 const loc = res.headers.get('Location');
+                // 跳转响应体没有用处，主动取消以免连接一直占着
+                try { if (res.body) await res.body.cancel(); } catch (e) {}
                 if (!loc) return res;
                 if (hop === maxHops) throw new Error('too_many_redirects');
                 current = new URL(loc, current).href;
@@ -1780,14 +1956,19 @@ export default {
         const url = new URL(request.url); const path = url.pathname;
         // 仅同源使用的 API 安全响应头。不再下发通配 CORS（Access-Control-Allow-Origin: *）：
         // 前端与 API 由同一个 Worker 提供，跨站读取既无必要，也会放大未来任何凭据处理失误的影响面。
-        const secHeaders = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store" };
+        const secHeaders = {
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+            "Permissions-Policy": "geolocation=(self), camera=(), microphone=(), payment=()",
+            "Strict-Transport-Security": "max-age=31536000",
+        };
         if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: secHeaders });
 
         try {
             // PWA Manifest Route
             if (path === "/manifest.json") {
                 const manifest = {
-                    name: "Nexus", short_name: "Nexus", start_url: "/", display: "standalone",
+                    id: "/", name: "Nexus", short_name: "Nexus", description: "个人智能导航：分组书签 · 即时搜索 · 快速便签",
+                    start_url: "/", scope: "/", display: "standalone", lang: "zh-CN",
                     background_color: "#0f172a", theme_color: "#0f172a",
                     icons: [
                         { src: SITE_ICON, sizes: "72x72", type: "image/png" },
@@ -1839,7 +2020,7 @@ export default {
                     "form-action 'self'",
                     "frame-ancestors 'none'",
                 ].join("; ");
-                return new Response(HTML_TEMPLATE({ coords, turnstile, nonce }), { headers: { "Content-Type": "text/html;charset=UTF-8", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache", "Content-Security-Policy": csp } });
+                return new Response(HTML_TEMPLATE({ coords, turnstile, nonce }), { headers: { "Content-Type": "text/html;charset=UTF-8", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache", "Permissions-Policy": "geolocation=(self), camera=(), microphone=(), payment=()", "Strict-Transport-Security": "max-age=31536000", "Content-Security-Policy": csp } });
             }
             
             // --- R2 Storage Handlers ---
@@ -1856,6 +2037,7 @@ export default {
                 const rl = await bumpRate(env, 'meta_' + ip, 30, 10 * 60 * 1000);
                 if (rl.blocked) return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429, headers: secHeaders });
                 const targetUrl = url.searchParams.get("url"); if (!targetUrl) return new Response("Missing URL", { status: 400, headers: secHeaders });
+                if (targetUrl.length > 2048) return new Response(JSON.stringify({ error: "URL too long" }), { status: 400, headers: secHeaders });
                 if (!isSafeTarget(targetUrl)) return new Response(JSON.stringify({ error: "URL not allowed" }), { status: 400, headers: secHeaders });
                 const empty = () => new Response(JSON.stringify({ title: "", description: "", icon: "" }), { headers: secHeaders });
                 let response;
@@ -1877,18 +2059,21 @@ export default {
                 // 优先用 <link rel="icon"> 作为图标（比 og:image 更适合小尺寸），相对路径解析为绝对地址
                 let icon = (state.icon || state.image || "").trim();
                 if (icon && !/^https?:/i.test(icon)) { try { icon = new URL(icon, targetUrl).href; } catch { icon = ""; } }
+                if (icon && !/^https?:\/\//i.test(icon)) icon = "";   // 相对路径解析后也只接受 http/https
                 return new Response(JSON.stringify({ title: state.title ? state.title.trim() : "", description: state.description ? state.description.trim() : "", icon }), { headers: secHeaders });
             }
             
             if (path === "/api/data") {
                 if (request.method === "GET") {
                     const dataObj = await env.NAV_R2.get("nav_data");
-                    let data = dataObj ? await dataObj.json() : [];
+                    let data = [];
+                    if (dataObj) { try { data = await dataObj.json(); } catch { data = []; } }
                     if (!Array.isArray(data)) data = [];
 
                     const settingsObj = await env.NAV_R2.get("nav_settings");
-                    let settings = settingsObj ? await settingsObj.json() : {};
-                    if (!settings || typeof settings !== "object") settings = {};
+                    let settings = {};
+                    if (settingsObj) { try { settings = await settingsObj.json(); } catch { settings = {}; } }
+                    if (!settings || typeof settings !== "object" || Array.isArray(settings)) settings = {};
 
                     const isAuth = await checkAuth(request, env);
                     if (!isAuth) {
@@ -1902,12 +2087,20 @@ export default {
                 }
                 if (request.method === "POST") {
                     if (!(await checkAuth(request, env))) return new Response("Unauthorized", { status: 401, headers: secHeaders });
+                    // 先看 Content-Length 快速拒绝，再按 UTF-8 字节数复核（raw.length 是 UTF-16 码元数，中文会少算 3 倍）
+                    if (Number(request.headers.get("content-length") || 0) > 4 * 1024 * 1024) return new Response("Payload Too Large", { status: 413, headers: secHeaders });
                     const raw = await request.text();
-                    if (raw.length > 4 * 1024 * 1024) return new Response("Payload Too Large", { status: 413, headers: secHeaders });
+                    if (new TextEncoder().encode(raw).byteLength > 4 * 1024 * 1024) return new Response("Payload Too Large", { status: 413, headers: secHeaders });
                     let body;
                     try { body = JSON.parse(raw); } catch { return new Response("Bad Request", { status: 400, headers: secHeaders }); }
-                    if (body && Array.isArray(body.groups)) await env.NAV_R2.put("nav_data", JSON.stringify(body.groups));
-                    if (body && body.settings) await env.NAV_R2.put("nav_settings", JSON.stringify(body.settings));
+                    if (!body || typeof body !== "object" || Array.isArray(body)) return new Response("Bad Request", { status: 400, headers: secHeaders });
+                    const hasGroups = body.groups !== undefined;
+                    const hasSettings = body.settings !== undefined;
+                    if (!hasGroups && !hasSettings) return new Response("Bad Request", { status: 400, headers: secHeaders });
+                    if (hasGroups && (!Array.isArray(body.groups) || body.groups.length > 1000)) return new Response("Bad Request", { status: 400, headers: secHeaders });
+                    if (hasSettings && (!body.settings || typeof body.settings !== "object" || Array.isArray(body.settings))) return new Response("Bad Request", { status: 400, headers: secHeaders });
+                    if (hasGroups) await env.NAV_R2.put("nav_data", JSON.stringify(body.groups));
+                    if (hasSettings) await env.NAV_R2.put("nav_settings", JSON.stringify(body.settings));
                     return new Response("Saved", { headers: secHeaders });
                 }
             }
@@ -1920,9 +2113,9 @@ export default {
                 const gate = await checkLoginThrottle(env, ip);
                 if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts" }), { status: 429, headers: secHeaders });
 
-                let body;
-                try { body = await request.json(); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
-                if (!body || typeof body.username !== 'string' || !body.username.trim() || typeof body.password !== 'string') {
+                const body = await readJsonObject(request);
+                if (!body) return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders });
+                if (typeof body.username !== 'string' || !body.username.trim() || typeof body.password !== 'string') {
                     return new Response(JSON.stringify({ message: '用户名和密码不能为空' }), { status: 400, headers: secHeaders });
                 }
                 if (body.password.length < 8) {
@@ -1942,6 +2135,8 @@ export default {
                 if (!saved || saved.salt !== creds.salt) {
                     return new Response(JSON.stringify({ message: '初始化冲突，请刷新后重试' }), { status: 409, headers: secHeaders });
                 }
+                // 新管理员上任：清掉此前残留的旧会话，避免旧令牌继续有效
+                try { await revokeOtherSessions(env, null); } catch (e) { /* 清理失败不影响初始化 */ }
                 const token = await createSession(env, creds.username);
                 return new Response(JSON.stringify({ token, warning: verdict.warning }), { headers: secHeaders });
             }
@@ -1950,14 +2145,14 @@ export default {
                 const ip = request.headers.get("CF-Connecting-IP") || "";
                 const gate = await checkLoginThrottle(env, ip);
                 if (gate.blocked) return new Response(JSON.stringify({ error: "too_many_attempts", retryAfter: gate.retryAfter }), { status: 429, headers: secHeaders });
-                let body;
-                try { body = await request.json(); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
+                const body = await readJsonObject(request);
+                if (!body) return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders });
 
                 const ts = await resolveTurnstile(env);
-                const verdict = await adjudicateTurnstile(body?.cfToken, ts, ip, body?.cfError);
+                const verdict = await adjudicateTurnstile(body.cfToken, ts, ip, body.cfError);
                 if (!verdict.pass) { await recordLoginFail(env, ip); return new Response(JSON.stringify({ error: 'turnstile_failed', codes: verdict.codes, message: tsFailMessage(verdict.codes) }), { status: 403, headers: secHeaders }); }
 
-                const stored = await verifyCreds(env, body?.username, body?.password);
+                const stored = await verifyCreds(env, body.username, body.password);
                 if (stored) {
                     await clearLoginFails(env, ip);
                     // 旧格式（无盐 / 单轮 SHA-256）登录成功后透明升级为 PBKDF2
@@ -1988,8 +2183,8 @@ export default {
                     }), { headers: secHeaders });
                 }
                 if (request.method === "POST") {
-                    let body;
-                    try { body = JSON.parse(await request.text()); } catch { return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders }); }
+                    const body = await readJsonObject(request);
+                    if (!body) return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders });
                     const s = await getSysSettings(env);
                     if (typeof body.siteKey === 'string') s.turnstileSiteKey = body.siteKey.trim();
                     if (typeof body.secretKey === 'string') s.turnstileSecretKey = body.secretKey.trim();
@@ -2049,6 +2244,35 @@ export default {
                 }), { headers: secHeaders });
             }
 
+            // 🟢 修改登录密码（需登录）：校验当前密码 → 重写 PBKDF2 凭据 → 吊销其他会话
+            if (path === "/api/password" && request.method === "POST") {
+                if (!(await checkAuth(request, env))) return new Response(JSON.stringify({ error: 'unauthorized', message: '请先登录' }), { status: 401, headers: secHeaders });
+                const ip = request.headers.get("CF-Connecting-IP") || "";
+                const gate = await checkLoginThrottle(env, ip);
+                if (gate.blocked) return new Response(JSON.stringify({ error: 'too_many_attempts', retryAfter: gate.retryAfter, message: '尝试次数过多，请稍后再试' }), { status: 429, headers: secHeaders });
+                const body = await readJsonObject(request);
+                if (!body) return new Response(JSON.stringify({ message: '请求格式错误' }), { status: 400, headers: secHeaders });
+                const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+                const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+                if (!currentPassword) return new Response(JSON.stringify({ message: '请输入当前密码' }), { status: 400, headers: secHeaders });
+                if (newPassword.length < 8) return new Response(JSON.stringify({ message: '新密码至少需要 8 位' }), { status: 400, headers: secHeaders });
+                if (newPassword === currentPassword) return new Response(JSON.stringify({ message: '新密码不能与当前密码相同' }), { status: 400, headers: secHeaders });
+                const storedObj = await env.NAV_R2.get('admin_hash');
+                let stored = null;
+                if (storedObj) { try { stored = await storedObj.json(); } catch { stored = null; } }
+                if (!stored || !stored.username) return new Response(JSON.stringify({ message: '账号状态异常，请重新初始化' }), { status: 409, headers: secHeaders });
+                const ok = await verifyCreds(env, stored.username, currentPassword);
+                if (!ok) {
+                    await recordLoginFail(env, ip);
+                    return new Response(JSON.stringify({ error: 'invalid_password', message: '当前密码不正确' }), { status: 403, headers: secHeaders });
+                }
+                await env.NAV_R2.put('admin_hash', JSON.stringify(await makeCreds(stored.username, newPassword)));
+                await clearLoginFails(env, ip);
+                let revoked = 0;
+                try { revoked = await revokeOtherSessions(env, request.headers.get('Authorization')); } catch (e) { /* 吊销失败不影响口令已更新 */ }
+                return new Response(JSON.stringify({ ok: true, revoked }), { headers: secHeaders });
+            }
+
             if (path === "/api/logout" && request.method === "POST") {
                 await revokeSession(env, request.headers.get("Authorization"));
                 return new Response("OK", { headers: secHeaders });
@@ -2057,7 +2281,7 @@ export default {
             if (path === "/api/check") { return (await checkAuth(request, env)) ? new Response("OK", { headers: secHeaders }) : new Response("Unauthorized", { status: 401, headers: secHeaders }); }
 
         } catch (e) { console.error('[worker] unhandled error:', (e && e.stack) || e); return new Response("Internal Server Error", { status: 500, headers: secHeaders }); }
-        return new Response("Not Found", { status: 404 });
+        return new Response("Not Found", { status: 404, headers: secHeaders });
     }
 };
 
@@ -2076,4 +2300,4 @@ async function checkAuth(req, env) {
 
 // 供 scripts/selftest.mjs 直接测试的纯函数（不影响 Worker 的 default export）。
 // 注意：Workers 运行时要求具名导出必须是函数或 ExportedHandler，不能导出字符串等常量（否则启动报错）。
-export { isSafeTarget, safeFetch, limitedBody, verifyCreds, makeCreds, pbkdf2Hash, hashText, safeEqual, createSession, revokeSession, pruneExpired, checkLoginThrottle, recordLoginFail, bumpRate, verifyTurnstile, adjudicateTurnstile, resolveTurnstile, checkAuth, tsFailMessage };
+export { isSafeTarget, safeFetch, limitedBody, verifyCreds, makeCreds, pbkdf2Hash, hashText, safeEqual, createSession, revokeSession, revokeOtherSessions, readJsonObject, pruneExpired, checkLoginThrottle, recordLoginFail, bumpRate, verifyTurnstile, adjudicateTurnstile, resolveTurnstile, checkAuth, tsFailMessage };

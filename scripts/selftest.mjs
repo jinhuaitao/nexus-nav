@@ -10,8 +10,12 @@
  *  5. Turnstile 判定（严格 / 宽松 / 密钥无效降级 / 应急关闭）
  *  6. /api/data 未登录过滤私有分组、私有链接与便签
  *  7. /api/meta 鉴权与 URL 白名单
- *  8. 响应头：CSP（nonce 覆盖全部内联脚本）、无通配 CORS、no-store
+ *  8. 响应头：CSP（nonce 覆盖全部内联脚本）、无通配 CORS、no-store、HSTS / Permissions-Policy
  *  9. 登录弹窗不变量（x-if 按需渲染 + autocomplete 标注）与 SRI 完整性标记
+ * 10. 修改密码：鉴权、当前密码校验、强度校验、吊销其他会话
+ * 11. 数据接口健壮性：损坏 JSON 容错、非法结构 400、字节级 4MB 限制
+ * 12. JSON 请求体校验（null / 数组 / 非法 JSON）与 SSRF 规则补充
+ * 13. 弹窗无障碍属性与版本一致性
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -28,7 +32,7 @@ const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
 const worker = await import('../_worker.js');
 const {
   default: nexus, isSafeTarget, verifyCreds, makeCreds, hashText, createSession, revokeSession,
-  pruneExpired, checkAuth, verifyTurnstile, adjudicateTurnstile, resolveTurnstile,
+  revokeOtherSessions, readJsonObject, pruneExpired, checkAuth, verifyTurnstile, adjudicateTurnstile, resolveTurnstile,
 } = worker;
 // Workers 运行时不允许导出字符串常量，因此版本号从源码解析
 const APP_VERSION = (workerSrc.match(/const APP_VERSION = "([^"]+)"/) || [])[1];
@@ -181,6 +185,15 @@ await test('setup：成功写入 PBKDF2 记录并返回可用令牌；重复 set
   assert.equal(await checkAuth(new Request('https://nav.test/x', { headers: { Authorization: token } }), env), true);
   const again = await nexus.fetch(jsonReq('/api/setup', { username: 'hacker', password: 'strong-pass-2' }), env);
   assert.equal(again.status, 403);
+});
+await test('setup：重新初始化后旧会话全部失效，新令牌可用', async () => {
+  const r2 = makeR2(); const env = makeEnv(r2);
+  const old = await createSession(env, 'admin');
+  const res = await nexus.fetch(jsonReq('/api/setup', { username: 'admin', password: 'strong-pass-1' }), env);
+  assert.equal(res.status, 200);
+  assert.equal(await checkAuth(new Request('https://nav.test/x', { headers: { Authorization: old } }), env), false);
+  const { token } = await res.json();
+  assert.equal(await checkAuth(new Request('https://nav.test/x', { headers: { Authorization: token } }), env), true);
 });
 await test('login：旧格式登录成功后自动升级为 PBKDF2，且新口令可继续登录', async () => {
   const salt = '0123456789abcdef';
@@ -359,6 +372,178 @@ await test('worker 源码不再使用单轮 SHA-256 存储新口令', () => {
   const credsBlock = workerSrc.slice(workerSrc.indexOf('async function makeCreds'), workerSrc.indexOf('async function revokeSession'));
   assert.ok(credsBlock.includes('pbkdf2Hash'));
   assert.ok(!/password:\s*await hashText/.test(credsBlock));
+});
+
+// ---------- 10. 修改密码 ----------
+section('10. /api/password 修改密码');
+const authReq = (path, body, token) => jsonReq(path, body, { Authorization: token });
+await test('password：未登录 401；非法 JSON / null 400', async () => {
+  const env = makeEnv(makeR2({ admin_hash: JSON.stringify(await makeCreds('admin', 'right-password')) }));
+  let res = await nexus.fetch(jsonReq('/api/password', { currentPassword: 'right-password', newPassword: 'new-password-1' }), env);
+  assert.equal(res.status, 401);
+  const token = await createSession(env, 'admin');
+  res = await nexus.fetch(authReq('/api/password', 'null', token), env);
+  assert.equal(res.status, 400);
+  res = await nexus.fetch(authReq('/api/password', '{bad', token), env);
+  assert.equal(res.status, 400);
+});
+await test('password：当前密码错误 403 且不修改凭据；短密码 / 与旧密码相同 400', async () => {
+  const creds = await makeCreds('admin', 'right-password');
+  const r2 = makeR2({ admin_hash: JSON.stringify(creds) });
+  const env = makeEnv(r2);
+  const token = await createSession(env, 'admin');
+  const ip = { 'CF-Connecting-IP': '203.0.113.77' };
+  let res = await nexus.fetch(jsonReq('/api/password', { currentPassword: 'wrong-password', newPassword: 'new-password-1' }, { Authorization: token, ...ip }), env);
+  assert.equal(res.status, 403);
+  assert.equal(JSON.parse(r2.store.get('admin_hash')).salt, creds.salt, '凭据不应被修改');
+  res = await nexus.fetch(jsonReq('/api/password', { currentPassword: 'right-password', newPassword: 'short' }, { Authorization: token, ...ip }), env);
+  assert.equal(res.status, 400);
+  assert.match((await res.json()).message, /至少需要 8 位/);
+  res = await nexus.fetch(jsonReq('/api/password', { currentPassword: 'right-password', newPassword: 'right-password' }, { Authorization: token, ...ip }), env);
+  assert.equal(res.status, 400);
+  // 正确修改一次，清掉失败计数
+  res = await nexus.fetch(jsonReq('/api/password', { currentPassword: 'right-password', newPassword: 'new-password-1' }, { Authorization: token, ...ip }), env);
+  assert.equal(res.status, 200);
+});
+await test('password：修改成功后再吊销其他会话，当前会话保留，旧密码失效', async () => {
+  const r2 = makeR2({ admin_hash: JSON.stringify(await makeCreds('admin', 'right-password')) });
+  const env = makeEnv(r2);
+  const tokenA = await createSession(env, 'admin');
+  const tokenB = await createSession(env, 'admin');
+  const res = await nexus.fetch(authReq('/api/password', { currentPassword: 'right-password', newPassword: 'brand-new-pass-9' }, tokenA), env);
+  assert.equal(res.status, 200);
+  const d = await res.json();
+  assert.equal(d.ok, true);
+  assert.equal(d.revoked, 1, '应恰好吊销 1 个其他会话');
+  const authA = new Request('https://nav.test/x', { headers: { Authorization: tokenA } });
+  const authB = new Request('https://nav.test/x', { headers: { Authorization: tokenB } });
+  assert.equal(await checkAuth(authA, env), true, '当前会话应保留');
+  assert.equal(await checkAuth(authB, env), false, '其他会话应被吊销');
+  assert.equal(await verifyCreds(env, 'admin', 'right-password'), null, '旧密码应失效');
+  assert.deepEqual(await verifyCreds(env, 'admin', 'brand-new-pass-9'), { username: 'admin', needsUpgrade: false });
+  const oldLogin = await nexus.fetch(jsonReq('/api/login', { username: 'admin', password: 'right-password' }), env);
+  assert.equal(oldLogin.status, 401);
+  const newLogin = await nexus.fetch(jsonReq('/api/login', { username: 'admin', password: 'brand-new-pass-9' }), env);
+  assert.equal(newLogin.status, 200);
+});
+await test('revokeOtherSessions 只保留指定令牌', async () => {
+  const r2 = makeR2(); const env = makeEnv(r2);
+  const keep = await createSession(env, 'admin');
+  await createSession(env, 'admin');
+  await createSession(env, 'admin');
+  assert.equal(await revokeOtherSessions(env, keep), 2);
+  assert.equal(r2.store.size, 1);
+  assert.equal(await checkAuth(new Request('https://nav.test/x', { headers: { Authorization: keep } }), env), true);
+});
+
+// ---------- 11. 数据接口健壮性 ----------
+section('11. /api/data 健壮性与字节级体积限制');
+await test('损坏的 nav_data / nav_settings 回退为空数据而非 500', async () => {
+  const env = makeEnv(makeR2({ nav_data: '{broken', nav_settings: 'not-json' }));
+  const res = await nexus.fetch(new Request('https://nav.test/api/data'), env);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { data: [], settings: {} });
+});
+await test('POST /api/data 校验结构：非对象 / 缺字段 / groups 非数组 / settings 非对象 → 400', async () => {
+  const r2 = makeR2(); const env = makeEnv(r2);
+  const token = await createSession(env, 'admin');
+  for (const body of ['null', '[]', '"str"', '{}', '{"groups":{}}', '{"settings":[]}', '{"settings":null}']) {
+    const res = await nexus.fetch(authReq('/api/data', body, token), env);
+    assert.equal(res.status, 400, body);
+  }
+  assert.equal(r2.store.has('nav_data'), false);
+  const ok = await nexus.fetch(authReq('/api/data', { groups: [{ id: 'g1', name: 'G', items: [] }], settings: { engine: 'bing' } }, token), env);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(JSON.parse(r2.store.get('nav_data'))[0].id, 'g1');
+  assert.equal(JSON.parse(r2.store.get('nav_settings')).engine, 'bing');
+});
+await test('POST /api/data 超过 4MB（UTF-8 字节）返回 413，中文不再被少算', async () => {
+  const env = makeEnv(makeR2());
+  const token = await createSession(env, 'admin');
+  // 每个中文字符 3 字节：1.5M 字符 ≈ 4.5MB > 4MB（旧的 raw.length 判定会放行）
+  const big = JSON.stringify({ settings: { memo: '中'.repeat(1500000) } });
+  assert.ok(big.length < 4 * 1024 * 1024);
+  const res = await nexus.fetch(authReq('/api/data', big, token), env);
+  assert.equal(res.status, 413);
+});
+
+// ---------- 12. JSON 体校验与 SSRF 补充 ----------
+section('12. JSON 请求体校验与 SSRF 规则补充');
+await test('readJsonObject：只接受纯对象', async () => {
+  const mk = (s) => new Request('https://nav.test/x', { method: 'POST', body: s });
+  assert.deepEqual(await readJsonObject(mk('{"a":1}')), { a: 1 });
+  assert.equal(await readJsonObject(mk('null')), null);
+  assert.equal(await readJsonObject(mk('[1,2]')), null);
+  assert.equal(await readJsonObject(mk('"str"')), null);
+  assert.equal(await readJsonObject(mk('{bad')), null);
+});
+await test('setup / login / turnstile 设置接口收到 JSON null 时返回 400 而非 500', async () => {
+  const env = makeEnv(makeR2());
+  let res = await nexus.fetch(jsonReq('/api/setup', 'null'), env);
+  assert.equal(res.status, 400);
+  res = await nexus.fetch(jsonReq('/api/login', 'null'), env);
+  assert.equal(res.status, 400);
+  const token = await createSession(env, 'admin');
+  res = await nexus.fetch(authReq('/api/settings/turnstile', 'null', token), env);
+  assert.equal(res.status, 400);
+});
+await test('isSafeTarget 补充拦截 .localdomain / .svc / .cluster.local / 192.88.99.0/24', () => {
+  for (const u of ['http://db.localdomain', 'http://api.default.svc', 'http://redis.cluster.local', 'http://192.88.99.1/']) {
+    assert.equal(isSafeTarget(u), false, u);
+  }
+});
+await test('/api/meta 拒绝超长 URL', async () => {
+  const env = makeEnv(makeR2());
+  const token = await createSession(env, 'admin');
+  const longUrl = 'https://example.com/' + 'a'.repeat(2100);
+  const res = await nexus.fetch(new Request('https://nav.test/api/meta?url=' + encodeURIComponent(longUrl), { headers: { Authorization: token } }), env);
+  assert.equal(res.status, 400);
+});
+
+// ---------- 13. 无障碍与响应头补充 ----------
+section('13. 无障碍属性与安全响应头');
+await test('HTML / API / 404 均带 Permissions-Policy 与 HSTS，404 也带 no-store', async () => {
+  const env = makeEnv(makeR2());
+  for (const [req, status] of [[new Request('https://nav.test/'), 200], [new Request('https://nav.test/api/status'), 200], [new Request('https://nav.test/nope'), 404]]) {
+    const res = await nexus.fetch(req, env);
+    assert.equal(res.status, status);
+    assert.match(res.headers.get('permissions-policy') || '', /geolocation=\(self\)/);
+    assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/);
+    if (status === 404) { assert.equal(res.headers.get('cache-control'), 'no-store'); assert.equal(res.headers.get('x-content-type-options'), 'nosniff'); }
+  }
+});
+await test('弹窗带 role="dialog" 与 aria-modal，修改密码 UI 已接入', () => {
+  assert.ok((workerSrc.match(/role="dialog"/g) || []).length >= 6);
+  assert.ok((workerSrc.match(/aria-modal="true"/g) || []).length >= 6);
+  assert.ok(workerSrc.includes('/api/password'));
+  assert.ok(workerSrc.includes('changePassword()'));
+  assert.ok(workerSrc.includes('normalizeUrl(raw)'));
+});
+await test('前端 normalizeUrl 只放行 http/https（真实执行页面脚本，防止模板字符串吞掉正则转义）', async () => {
+  const res = await nexus.fetch(new Request('https://nav.test/'), makeEnv(makeR2()));
+  const html = await res.text();
+  const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  const big = scripts.reduce((a, b) => a.length > b.length ? a : b);
+  const prev = { window: globalThis.window, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage };
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+  globalThis.window = {};
+  try {
+    const app = new Function(big + '; return app();')();
+    assert.equal(app.normalizeUrl('https://example.com'), 'https://example.com/');
+    assert.equal(app.normalizeUrl('example.com/a?b=1'), 'https://example.com/a?b=1');
+    assert.equal(app.normalizeUrl('localhost:3000'), 'https://localhost:3000/');
+    assert.equal(app.normalizeUrl('http://localhost:3000/x'), 'http://localhost:3000/x');
+    for (const bad of ['javascript:alert(1)', 'data:text/html,x', 'mailto:a@b.com', 'ftp://example.com', '', null]) {
+      assert.equal(app.normalizeUrl(bad), '', String(bad));
+    }
+    // sanitizeLinks：丢弃非 http(s) 链接并补全协议
+    app.groups = [{ id: 'g1', items: [{ id: '1', url: 'https://ok.com' }, { id: '2', url: 'javascript:alert(1)' }, null, { id: '3', url: 'example.net' }] }];
+    assert.equal(app.sanitizeLinks(), 2);
+    assert.deepEqual(app.groups[0].items.map(i => i.url), ['https://ok.com/', 'https://example.net/']);
+  } finally {
+    globalThis.window = prev.window; globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
+  }
 });
 
 // ---------- 汇总 ----------

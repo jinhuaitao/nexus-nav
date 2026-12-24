@@ -5,10 +5,10 @@
 **部署在 Cloudflare Worker 上的个人导航站**  
 分组书签 · 即时搜索 · 快速便签 · 玻璃拟态外观 · 安全加固
 
-[![Version](https://img.shields.io/badge/version-22.10.0-6366f1?style=flat-square)](package.json)
+[![Version](https://img.shields.io/badge/version-22.11.0-6366f1?style=flat-square)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Storage](https://img.shields.io/badge/storage-R2%20Bucket-0ea5e9?style=flat-square)](https://developers.cloudflare.com/r2/)
-[![Tests](https://img.shields.io/badge/tests-31%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
+[![Tests](https://img.shields.io/badge/tests-46%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
 
 </div>
 
@@ -22,8 +22,9 @@
 | 🗂 **分组管理** | 分组与卡片均可拖拽排序（组内 / 跨组），支持私密分组、右键菜单、编辑模式 |
 | 📝 **快速便签** | `Shift+N` 随时记录，自动保存，仅登录后可见 |
 | 🎨 **外观定制** | Bing 每日壁纸或自定义图片 / 视频背景、毛玻璃、卡片浓度、图标尺寸、深浅主题 |
-| 🔐 **安全加固** | PBKDF2 口令、哈希会话、登录限流、CSP + SRI、SSRF 防护、可选 Turnstile |
-| 📦 **导入导出** | Chrome / Edge 书签按文件夹自动分组，JSON 备份与恢复 |
+| 🔐 **安全加固** | PBKDF2 口令、应用内修改密码（自动吊销其他会话）、哈希会话、登录限流、CSP + SRI、SSRF 防护、可选 Turnstile |
+| 📦 **导入导出** | Chrome / Edge 书签按文件夹自动分组，JSON 备份与恢复（覆盖前二次确认，仅接受 http/https 链接） |
+| 🛡 **可靠保存** | 保存失败不再静默丢数据：保持「待保存」提示，恢复在线 / 切回页面自动补发 |
 | 📱 **PWA** | 可安装到桌面 / 主屏；Service Worker 只缓存白名单 CDN 静态资源 |
 
 ---
@@ -67,7 +68,7 @@
 | --- | --- |
 | 🎨 **外观** | 背景源（Bing / 自定义 URL）、布局宽度、顶部栏透明度、图标大小、背景模糊、图标透明度、卡片浓度、浅色模式保留壁纸 |
 | 🔍 **搜索** | 默认搜索引擎（与顶部快捷标签同步）、自定义搜索引擎地址前缀 |
-| 🛡 **安全** | 人机验证（Turnstile）密钥与容错模式、保存 / 自检 / 清空，标签带状态圆点 |
+| 🛡 **安全** | 修改登录密码（校验当前密码，成功后吊销其他设备会话）、人机验证（Turnstile）密钥与容错模式、保存 / 自检 / 清空，标签带状态圆点 |
 | 💾 **数据** | 导入 Chrome / Edge 书签、备份（JSON）、恢复；附明文备份风险提示 |
 
 > **提示**：「恢复默认」只重置外观与搜索设置，**不会删除链接与便签**；备份文件为明文 JSON，包含私有链接与便签，请勿公开分享。
@@ -137,14 +138,15 @@
 
 | 方面 | 实现 |
 | --- | --- |
-| 口令存储 | PBKDF2-HMAC-SHA256，100,000 次迭代 + 16 字节随机盐；旧格式登录后透明升级 |
+| 口令存储 | PBKDF2-HMAC-SHA256，100,000 次迭代 + 16 字节随机盐；旧格式登录后透明升级；用户名不匹配时也执行等成本哈希，降低计时枚举 |
+| 口令修改 | `POST /api/password` 校验当前密码（接入登录限流）后重写凭据，并吊销除当前会话外的全部会话；重新初始化也会清空旧会话 |
 | 会话令牌 | 服务端 32 字节随机令牌，R2 只存 `sha256(token)`，30 天过期，登出即吊销 |
 | 登录限流 | 同 IP 10 分钟失败 8 次临时锁定（429），成功即清零 |
-| 页面安全 | 每请求随机 nonce 的 CSP、`frame-ancestors 'none'`、Alpine / Sortable / FontAwesome 的 SRI、无内联事件处理器 |
-| 元数据抓取 | `/api/meta` 需登录 + 限流；逐跳校验重定向（≤ 3 跳）；仅解析 HTML，响应体超 512 KB 截断 |
-| SSRF 防护 | 仅放行 http/https，拦截 localhost、内网与保留地址段；IPv6 仅允许全球单播 `2000::/3` |
-| 私密内容 | 匿名读取过滤私有分组 / 链接，不下发便签 `memo`；API 无通配 CORS，全部 `no-store` |
-| 写入保护 | `/api/data` 4 MB 上限与 JSON 校验；初始化要求口令 ≥ 8 位并做写后回读 |
+| 页面安全 | 每请求随机 nonce 的 CSP、`frame-ancestors 'none'`、HSTS、Permissions-Policy、Alpine / Sortable / FontAwesome 的 SRI、无内联事件处理器 |
+| 元数据抓取 | `/api/meta` 需登录 + 限流；URL ≤ 2048 字符；逐跳校验重定向（≤ 3 跳）；仅解析 HTML，响应体超 512 KB 截断；图标只接受 http/https |
+| SSRF 防护 | 仅放行 http/https，拦截 localhost、内网与保留地址段；IPv6 仅允许全球单播 `2000::/3`；补充 `.localdomain` / `.svc` / `.cluster.local` / `192.88.99.0/24` |
+| 私密内容 | 匿名读取过滤私有分组 / 链接，不下发便签 `memo`；API 无通配 CORS，全部 `no-store`；404 同样带安全头 |
+| 写入保护 | `/api/data` 4 MB 上限（按 UTF-8 字节计算）与结构校验（groups 必须为数组、settings 必须为对象）；初始化要求口令 ≥ 8 位并做写后回读 |
 
 > 仍请注意：导出备份会把私有链接与便签以明文写入 JSON；当前为**单管理员模型**，多用户隔离需自行扩展。
 
@@ -159,7 +161,7 @@ nexus-nav-main/
 ├── package.json          # deploy / dev / ensure-r2 / test / check
 ├── scripts/
 │   ├── ensure-r2.mjs     # 部署前幂等建桶
-│   └── selftest.mjs      # 31 项零依赖自测
+│   └── selftest.mjs      # 46 项零依赖自测
 └── README.md
 ```
 
@@ -174,7 +176,8 @@ nexus-nav-main/
 | `/manifest.json` `/sw.js` | GET | 否 | PWA 清单与 Service Worker |
 | `/api/status` | GET | 否 | 是否已初始化 |
 | `/api/data` | GET / POST | GET 可选 / POST 必须 | 读取（匿名过滤私有内容）/ 保存导航与设置 |
-| `/api/setup` `/api/login` `/api/logout` | POST | 否 / 否 / 是 | 初始化、登录、登出 |
+| `/api/setup` `/api/login` `/api/logout` | POST | 否 / 否 / 是 | 初始化（清空旧会话）、登录、登出 |
+| `/api/password` | POST | 是 | 修改登录密码（校验当前密码，吊销其他会话） |
 | `/api/check` | GET | 是 | 校验会话 |
 | `/api/meta` | GET | 是 | 抓取网页标题 / 描述 / 图标 |
 | `/api/settings/turnstile` | GET / POST | 是 | 读取 / 保存 Turnstile 配置 |
@@ -199,11 +202,11 @@ nexus-nav-main/
 npm install       # 安装 wrangler
 npm run dev       # 本地启动 wrangler dev
 npm run deploy    # 自动建桶并部署
-npm test          # 运行 31 项自测断言（零依赖、无需网络）
+npm test          # 运行 46 项自测断言（零依赖、无需网络）
 npm run check     # wrangler 干跑校验
 ```
 
-自测覆盖：SSRF 过滤（含 IPv4 映射 IPv6 绕过）、PBKDF2 与旧格式升级、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、CSP / nonce / SRI / 无 CORS、登录弹窗不变量与版本一致性。
+自测覆盖（46 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）。
 
 ---
 
@@ -235,6 +238,11 @@ npm run check     # wrangler 干跑校验
 </details>
 
 <details>
+<summary><b>忘记密码 / 想换管理员账号？</b></summary>
+<br>到 Cloudflare 控制台 → R2 桶 <code>nexus-nav-data</code> → 删除对象 <code>admin_hash</code>（链接、设置与便签都保存在 <code>nav_data</code> / <code>nav_settings</code>，不受影响），刷新站点即可重新进入「初始化管理员」流程。重新初始化会自动清空此前残留的全部会话令牌。
+</details>
+
+<details>
 <summary><b>数据存在哪？会丢吗？</b></summary>
 <br>导航与设置存 R2 的 `nav_data` / `nav_settings`，管理员凭据存 `admin_hash`，会话存 `session_*`（30 天过期）。建议定期在「系统设置 → 数据」导出 JSON 备份。
 </details>
@@ -245,7 +253,8 @@ npm run check     # wrangler 干跑校验
 
 | 版本 | 主题 | 摘要 |
 | --- | --- | --- |
-| **v22.10** | 设置分类 | 设置面板拆分为 外观 / 搜索 / 安全 / 数据 四类；新增默认引擎切换与备份风险提示 |
+| **v22.11** | 密码与可靠性 | 应用内修改密码并吊销其他会话；统一 JSON 体校验与 4MB 字节级限制；损坏数据容错；保存失败提示与自动重试；链接仅允许 http/https；HSTS / Permissions-Policy；弹窗无障碍属性 |
+| v22.10 | 设置分类 | 设置面板拆分为 外观 / 搜索 / 安全 / 数据 四类；新增默认引擎切换与备份风险提示 |
 | v22.9.2 | 安全加固 | PBKDF2 口令、会话哈希存储、CSP + SRI、`/api/meta` 限流与逐跳校验、移除通配 CORS |
 | v22.9 | 登录体验 | 登录弹窗重做、密码可见性、Caps Lock 提示、Turnstile 配置即时生效 |
 | v22.8 | 点击修复 | 遮罩 `@click.self` 替代全局监听，修复弹窗打开即关闭 |
