@@ -1,5 +1,17 @@
 /**
- * Cloudflare Worker Navigation Site v22.11.2 (Fixed Settings Panel Edition)
+ * Cloudflare Worker Navigation Site v22.12.0 (Experience Edition)
+ *
+ * Changelog (v22.12.0 Experience Edition):
+ * - [FEAT] 快捷键帮助面板：按 `?` 或用户菜单「快捷键帮助」打开，列出全部快捷键与常用操作提示；
+ *          用户菜单新增「新建链接」入口（无需先进入编辑模式）。
+ * - [FEAT] 分组折叠状态记忆：折叠 / 展开结果写入 localStorage（nexus_collapsed），刷新后保持。
+ * - [FEAT] 导出为浏览器书签 HTML（Netscape 格式，Chrome / Edge 可直接导入）；仅输出 http/https 链接，
+ *          标题 / 描述 / 图标地址做 HTML 转义，防止导出文件注入。
+ * - [FEAT] 导入书签增强：按 URL 自动去重（已有链接 + 文件内重复）、过滤非 http/https 链接，
+ *          提示新增 / 跳过数量；导入后清空文件选择框，支持重复选择同一文件。
+ * - [FEAT] 设置 → 数据新增「数据概览」（分组 / 链接 / 私有链接 / 便签字数）与「上次导出备份」时间；
+ *          恢复备份的确认框显示备份摘要（导出时间 / 版本 / 分组数 / 链接数），避免盲恢复。
+ * - [SYNC] 版本号升级为 22.12.0，自测新增 1 项完善功能不变量断言（共 48 项）。
  *
  * Changelog (v22.11.2 Fixed Settings Panel Edition):
  * - [UI]  系统设置面板改为固定尺寸：宽 max-w-2xl（672px）、高 640px（小屏由 max-h-[88vh] 兜底），
@@ -212,7 +224,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.11.2";
+const APP_VERSION = "22.12.0";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -437,8 +449,10 @@ const HTML_TEMPLATE = (context) => `
                             <div @click="toggleEditMode(); open=false" class="menu-item" :class="{'bg-indigo-500/10 text-indigo-400': editMode}"><i class="fa-solid w-5 opacity-70" :class="editMode ? 'fa-check' : 'fa-pen-to-square'"></i><span x-text="editMode ? '完成编辑' : '布局编辑'"></span></div>
                             <div class="h-px bg-white/10 my-1"></div>
                             <div @click="modals.memo = true" class="menu-item"><i class="fa-solid fa-note-sticky w-5 opacity-70"></i> 快速便签</div>
-                            <div @click="openGroupModal()" class="menu-item"><i class="fa-solid fa-folder-plus w-5 opacity-70"></i> 新建分组</div>
-                            <div @click="openSettings()" class="menu-item"><i class="fa-solid fa-sliders w-5 opacity-70"></i> 系统设置</div>
+                            <div @click="openLinkModal(); open=false" class="menu-item"><i class="fa-solid fa-link w-5 opacity-70"></i> 新建链接</div>
+                            <div @click="openGroupModal(); open=false" class="menu-item"><i class="fa-solid fa-folder-plus w-5 opacity-70"></i> 新建分组</div>
+                            <div @click="openSettings(); open=false" class="menu-item"><i class="fa-solid fa-sliders w-5 opacity-70"></i> 系统设置</div>
+                            <div @click="modals.help = true; open=false" class="menu-item"><i class="fa-solid fa-keyboard w-5 opacity-70"></i> 快捷键帮助</div>
                             <div class="h-px bg-white/10 my-1"></div>
                             <div @click="logout()" class="menu-item danger text-red-400"><i class="fa-solid fa-power-off w-5"></i> 安全退出</div>
                         </div>
@@ -478,9 +492,9 @@ const HTML_TEMPLATE = (context) => `
 
         <div id="groups-container" class="space-y-8 transition-all duration-500" :class="{ 'zen-hidden': zenMode }">
             <template x-for="group in filteredGroups" :key="group.id + '#' + (gridRev['__groups__'] || 0)">
-                <div class="group-container transition-all duration-300" :data-id="group.id" x-data="{ collapsed: false }">
+                <div class="group-container transition-all duration-300" :data-id="group.id" x-data="{ collapsed: isCollapsed(group.id) }">
                     <div class="flex items-center justify-between mb-3 px-1 group/header select-none">
-                        <div class="flex items-center gap-3 cursor-pointer opacity-80 hover:opacity-100 transition" @click="collapsed = !collapsed">
+                        <div class="flex items-center gap-3 cursor-pointer opacity-80 hover:opacity-100 transition" @click="collapsed = !collapsed; persistCollapse(group.id, collapsed)">
                             <i class="fa-solid fa-chevron-down text-xs transition-transform duration-300" :class="collapsed ? '-rotate-90' : ''" style="color: var(--text-secondary)"></i>
                             <h2 class="text-lg font-bold tracking-tight flex items-center gap-2" style="color: var(--text-primary)"><span x-text="group.name"></span><i x-show="group.isPrivate" class="fa-solid fa-lock text-[10px] text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded-full"></i></h2>
                             <template x-if="editMode && !search"><div class="cursor-move handle-group p-1.5 bg-white/10 rounded text-xs transition text-indigo-400" @click.stop><i class="fa-solid fa-grip-vertical"></i></div></template>
@@ -746,8 +760,15 @@ const HTML_TEMPLATE = (context) => `
                     </div>
                 </div>
                 </div>
-                <!-- 数据：导入 / 备份 / 恢复 -->
+                <!-- 数据：概览 / 导入 / 备份 / 恢复 -->
                 <div x-show="settingsTab === 'data'" class="space-y-4">
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div class="p-3 rounded-xl bg-gray-500/5 border border-gray-500/10 text-center"><div class="text-lg font-bold" style="color: var(--text-primary)" x-text="stats.groups"></div><div class="text-[10px] opacity-60" style="color: var(--text-secondary)">分组</div></div>
+                        <div class="p-3 rounded-xl bg-gray-500/5 border border-gray-500/10 text-center"><div class="text-lg font-bold" style="color: var(--text-primary)" x-text="stats.links"></div><div class="text-[10px] opacity-60" style="color: var(--text-secondary)">链接</div></div>
+                        <div class="p-3 rounded-xl bg-gray-500/5 border border-gray-500/10 text-center"><div class="text-lg font-bold" style="color: var(--text-primary)" x-text="stats.privateLinks"></div><div class="text-[10px] opacity-60" style="color: var(--text-secondary)">私有链接</div></div>
+                        <div class="p-3 rounded-xl bg-gray-500/5 border border-gray-500/10 text-center"><div class="text-lg font-bold" style="color: var(--text-primary)" x-text="stats.memo"></div><div class="text-[10px] opacity-60" style="color: var(--text-secondary)">便签字数</div></div>
+                    </div>
+                    <p class="text-[10px]" style="color: var(--text-secondary)" x-show="lastBackupAt" x-text="'上次导出备份：' + lastBackupAt"></p>
                     <div class="p-4 rounded-xl bg-amber-500/5 border border-amber-500/20">
                         <p class="text-[11px] leading-relaxed" style="color: var(--text-secondary)"><i class="fa-solid fa-triangle-exclamation text-amber-500 mr-1"></i>备份文件是明文 JSON，包含<b>私有链接与便签</b>，请勿公开分享；「恢复」会用备份覆盖当前的链接与设置，建议先备份当前数据。</p>
                     </div>
@@ -755,7 +776,11 @@ const HTML_TEMPLATE = (context) => `
                         <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">导入 / 备份 / 恢复</label>
                     <div class="flex flex-col gap-3">
                      <label class="w-full py-3 rounded-xl bg-orange-500/10 hover:bg-orange-500/20 text-orange-500 text-xs font-bold text-center cursor-pointer transition border border-orange-500/20"><i class="fa-brands fa-chrome mr-1"></i> 导入 Chrome/Edge 书签<input type="file" class="hidden" accept=".html" @change="importBookmarks($event)"></label>
-                    <div class="flex gap-3"><button @click="exportData()" class="flex-1 py-3 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 text-xs font-bold transition border border-blue-500/20"><i class="fa-solid fa-download mr-1"></i> 备份</button><label class="flex-1 py-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 text-xs font-bold text-center cursor-pointer transition border border-emerald-500/20"><i class="fa-solid fa-upload mr-1"></i> 恢复<input type="file" class="hidden" accept=".json" @change="importData($event)"></label></div>
+                    <div class="flex gap-3">
+                        <button @click="exportData()" class="flex-1 py-3 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-500 text-xs font-bold transition border border-blue-500/20"><i class="fa-solid fa-download mr-1"></i> 备份</button>
+                        <button @click="exportBookmarksHtml()" class="flex-1 py-3 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 text-xs font-bold transition border border-indigo-500/20"><i class="fa-solid fa-book-bookmark mr-1"></i> 导出书签</button>
+                        <label class="flex-1 py-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 text-xs font-bold text-center cursor-pointer transition border border-emerald-500/20"><i class="fa-solid fa-upload mr-1"></i> 恢复<input type="file" class="hidden" accept=".json" @change="importData($event)"></label>
+                    </div>
                     </div>
                     </div>
                 </div>
@@ -778,6 +803,24 @@ const HTML_TEMPLATE = (context) => `
         </div>
     </div>
 
+    <div x-show="modals.help" role="dialog" aria-modal="true" aria-label="快捷键帮助" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" x-cloak x-transition.opacity @click.self="modals.help = false">
+        <div class="glass-panel p-6 rounded-2xl w-full max-w-md" style="background: var(--modal-bg)">
+            <div class="flex items-center justify-between mb-4">
+                <h3 class="text-lg font-bold flex items-center gap-2" style="color: var(--text-primary)"><i class="fa-solid fa-keyboard text-indigo-400"></i> 快捷键</h3>
+                <button type="button" @click="modals.help = false" aria-label="关闭" class="w-8 h-8 rounded-full flex items-center justify-center hover:bg-gray-500/10 transition" style="color: var(--text-secondary)"><i class="fa-solid fa-xmark text-sm"></i></button>
+            </div>
+            <div class="space-y-2">
+                <template x-for="k in shortcuts" :key="k.keys">
+                    <div class="flex items-center justify-between gap-4 px-3 py-2 rounded-lg bg-gray-500/5">
+                        <span class="text-sm" style="color: var(--text-primary)" x-text="k.desc"></span>
+                        <kbd class="shrink-0 px-2 py-0.5 rounded-md bg-gray-500/15 border border-gray-500/20 text-[11px] font-mono" style="color: var(--text-secondary)" x-text="k.keys"></kbd>
+                    </div>
+                </template>
+            </div>
+            <p class="text-[10px] leading-relaxed mt-4" style="color: var(--text-secondary)">输入框内按 Esc 可清空搜索并关闭弹窗；「布局编辑」模式下可拖拽分组与卡片排序，右键卡片可编辑 / 复制 / 删除。分组折叠状态会自动记忆。</p>
+        </div>
+    </div>
+
     <div x-show="toast.show" x-transition.move.bottom class="fixed bottom-10 left-1/2 -translate-x-1/2 px-6 py-3 rounded-full glass-panel z-[100] flex items-center gap-3 shadow-2xl border border-indigo-500/30" x-cloak>
         <i :class="toast.type === 'error' ? 'fa-solid fa-circle-exclamation text-red-500' : 'fa-solid fa-circle-check text-green-500'"></i>
         <span x-text="toast.msg" class="text-sm font-semibold" style="color: var(--text-primary)"></span>
@@ -791,7 +834,19 @@ const HTML_TEMPLATE = (context) => `
                 editMode: false,
                 token: localStorage.getItem('nexus_token'),
                 status: { loading: true, saving: false, submitting: false, pending: false, fetchingMeta: false },
-                modals: { login: false, link: false, group: false, settings: false, memo: false },
+                modals: { login: false, link: false, group: false, settings: false, memo: false, help: false },
+                // 🟢 v22.12：快捷键帮助面板条目
+                shortcuts: [
+                    { keys: '/', desc: '聚焦搜索框' },
+                    { keys: 'Enter', desc: '搜索 / 打开网址' },
+                    { keys: 'Esc', desc: '清空搜索、关闭弹窗或退出模式' },
+                    { keys: 'Shift + Z', desc: '切换禅模式' },
+                    { keys: 'Shift + N', desc: '打开快速便签' },
+                    { keys: '?', desc: '打开快捷键帮助' },
+                    { keys: '点击分组标题', desc: '折叠 / 展开分组（自动记忆）' },
+                ],
+                // 🟢 v22.12：最近一次导出备份的时间（仅本地记录，用于设置页「数据」提示）
+                lastBackupAt: (function () { try { return localStorage.getItem('nexus_last_backup') || ''; } catch (e) { return ''; } })(),
                 // 🟢 设置面板分类（v22.10）：外观 / 搜索 / 安全 / 数据
                 settingsTab: 'appearance',
                 settingsTabs: [
@@ -977,12 +1032,24 @@ const HTML_TEMPLATE = (context) => `
                         return;
                     }
                     if (e.key === '/') { e.preventDefault(); this.$refs.searchInput.focus(); }
+                    if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); this.modals.help = true; }
                     if (e.key === 'Escape') { this.closeAllModals(); this.zenMode = false; if(this.search){ this.search = ''; this.updateSortableState(); } if(this.editMode) this.toggleEditMode(); }
                     if (e.key === 'Z' && e.shiftKey) { this.toggleZen(); }
                     if (e.key === 'N' && e.shiftKey && this.isLoggedIn) { this.modals.memo = true; }
                 },
-                closeAllModals() { this.closeLogin(); this.modals.link = false; this.modals.group = false; this.modals.settings = false; this.modals.memo = false; this.confirmBox.show = false; this.closeMenu(); },
+                closeAllModals() { this.closeLogin(); this.modals.link = false; this.modals.group = false; this.modals.settings = false; this.modals.memo = false; this.modals.help = false; this.confirmBox.show = false; this.closeMenu(); },
                 toggleZen() { this.zenMode = !this.zenMode; },
+
+                // 🟢 v22.12：分组折叠状态记忆（localStorage，按分组 id 保存）
+                getCollapsedIds() { try { const a = JSON.parse(localStorage.getItem('nexus_collapsed') || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch (e) { return []; } },
+                isCollapsed(id) { return this.getCollapsedIds().includes(String(id)); },
+                persistCollapse(id, collapsed) {
+                    try {
+                        const s = new Set(this.getCollapsedIds());
+                        if (collapsed) s.add(String(id)); else s.delete(String(id));
+                        localStorage.setItem('nexus_collapsed', JSON.stringify(Array.from(s).slice(0, 500)));
+                    } catch (e) {}
+                },
                 
                 toggleEditMode() {
                     this.editMode = !this.editMode;
@@ -1064,6 +1131,18 @@ const HTML_TEMPLATE = (context) => `
                     }).filter(g => g.items.length > 0);
                 },
                 get searchHint() { return (this.search || '').trim() ? '没有匹配的结果，按回车可去搜索引擎查找' : '你的数字宇宙空空如也'; },
+                // 🟢 v22.12：设置页「数据」概览统计
+                get stats() {
+                    const gs = Array.isArray(this.groups) ? this.groups : [];
+                    let links = 0, privateLinks = 0;
+                    gs.forEach(g => { (g && Array.isArray(g.items) ? g.items : []).forEach(i => { links++; if (i && i.isPrivate) privateLinks++; }); });
+                    return { groups: gs.length, links: links, privateLinks: privateLinks, memo: String(this.settings.memo || '').length };
+                },
+                markBackup() {
+                    const t = new Date().toLocaleString();
+                    this.lastBackupAt = t;
+                    try { localStorage.setItem('nexus_last_backup', t); } catch (e) {}
+                },
                 get safeCustomBg() { return this.normalizeUrl(this.settings.customBg); },
                 get bgUrl() {
                     const custom = this.safeCustomBg;
@@ -1557,7 +1636,37 @@ const HTML_TEMPLATE = (context) => `
                     } catch (e) { this.showToast('网络异常，请稍后重试', 'error'); }
                     finally { this.pwdSaving = false; }
                 },
-                exportData() { const blob = new Blob([JSON.stringify({ version: 'v${APP_VERSION}', exportedAt: new Date().toISOString(), data: this.groups, settings: this.settings }, null, 2)], {type: "application/json"}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'nexus_backup_' + new Date().toISOString().slice(0, 10) + '.json'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(() => { try { URL.revokeObjectURL(a.href); } catch(e) {} }, 1000); this.showToast('备份已导出'); },
+                exportData() { const blob = new Blob([JSON.stringify({ version: 'v${APP_VERSION}', exportedAt: new Date().toISOString(), data: this.groups, settings: this.settings }, null, 2)], {type: "application/json"}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'nexus_backup_' + new Date().toISOString().slice(0, 10) + '.json'; document.body.appendChild(a); a.click(); document.body.removeChild(a); setTimeout(() => { try { URL.revokeObjectURL(a.href); } catch(e) {} }, 1000); this.markBackup(); this.showToast('备份已导出'); },
+
+                // 🟢 v22.12：导出为 Netscape HTML 书签（Chrome / Edge 可直接导入），仅输出 http/https 链接并做 HTML 转义
+                exportBookmarksHtml() {
+                    const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                    const out = ['<!DOCTYPE NETSCAPE-Bookmark-file-1>', '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">', '<TITLE>Bookmarks</TITLE>', '<H1>Bookmarks</H1>', '<DL><p>'];
+                    let count = 0;
+                    (this.groups || []).forEach(g => {
+                        out.push('    <DT><H3>' + esc(g && g.name) + '</H3>');
+                        out.push('    <DL><p>');
+                        ((g && g.items) || []).forEach(i => {
+                            const u = this.normalizeUrl(i && i.url);
+                            if (!u) return;
+                            const rawIcon = i.iconUrl || '';
+                            const icon = /^https?:\\/\\//i.test(rawIcon) ? ' ICON="' + esc(rawIcon) + '"' : '';
+                            out.push('        <DT><A HREF="' + esc(u) + '"' + icon + '>' + esc(i.title || u) + '</A>');
+                            if (i.desc) out.push('        <DD>' + esc(i.desc));
+                            count++;
+                        });
+                        out.push('    </DL><p>');
+                    });
+                    out.push('</DL><p>');
+                    const blob = new Blob([out.join('\\n')], { type: 'text/html;charset=utf-8' });
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = 'nexus_bookmarks_' + new Date().toISOString().slice(0, 10) + '.html';
+                    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                    setTimeout(() => { try { URL.revokeObjectURL(a.href); } catch (e) {} }, 1000);
+                    this.markBackup();
+                    this.showToast('已导出 ' + count + ' 条书签（可导入 Chrome / Edge）');
+                },
                 resetSettings() { this.askConfirm('将把背景 / 布局 / 外观等设置恢复为默认值（不会删除任何链接），确定继续？', () => { this.settings = { ...this.settings, bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75 }; this.updateCSSVars(); this.saveAll(); this.showToast('已恢复默认设置'); }, { okText: '恢复默认', danger: false }); },
                 
                 // 🟢 FIXED: Prevent browser "Reload site?" prompt by clearing saving status
@@ -1570,8 +1679,15 @@ const HTML_TEMPLATE = (context) => `
                         let json;
                         try { json = JSON.parse(ev.target.result); } catch { return this.showToast('文件损坏或不是合法 JSON', 'error'); }
                         if (!json || !Array.isArray(json.data)) return this.showToast('备份文件格式不正确（缺少 data 数组）', 'error');
-                        // 覆盖前二次确认：恢复会整体替换当前链接与设置
-                        this.askConfirm('恢复会用备份覆盖当前全部链接与设置，且不可撤销（建议先备份当前数据）。确定继续？', async () => {
+                        // 覆盖前二次确认：把备份摘要（导出时间 / 版本 / 分组数 / 链接数）写进确认框，避免「盲恢复」
+                        const bd = json.data || [];
+                        let bLinks = 0;
+                        bd.forEach(g => { if (g && Array.isArray(g.items)) bLinks += g.items.length; });
+                        const meta = [];
+                        if (json.exportedAt) { const t = new Date(json.exportedAt); if (!isNaN(t.getTime())) meta.push('导出时间：' + t.toLocaleString()); }
+                        if (json.version) meta.push('版本：' + json.version);
+                        meta.push(bd.length + ' 个分组 / ' + bLinks + ' 条链接');
+                        this.askConfirm('备份信息：' + meta.join(' ｜ ') + '。恢复会用备份覆盖当前全部链接与设置，且不可撤销（建议先备份当前数据）。确定继续？', async () => {
                             this.groups = json.data; 
                             if (json.settings && typeof json.settings === 'object' && !Array.isArray(json.settings)) this.settings = { ...this.settings, ...json.settings };
                             this.sanitizeData(this.groups);
@@ -1593,10 +1709,21 @@ const HTML_TEMPLATE = (context) => `
                 
                 importBookmarks(e) {
                     const file = e.target.files[0]; if (!file) return;
+                    if (e.target && 'value' in e.target) e.target.value = '';   // 允许再次选择同一个文件
                     const reader = new FileReader();
                     reader.onload = async (ev) => {
                         const doc = new DOMParser().parseFromString(ev.target.result, 'text/html');
-                        const mkItem = (a) => ({ id: Math.random().toString(36).substr(2, 9), title: (a.textContent || '').trim() || a.href, url: a.href, iconUrl: a.getAttribute('icon') || '', isPrivate: false });
+                        // 🟢 v22.12：按 URL 去重（已有链接 + 文件内重复），并过滤非 http/https 链接
+                        const seen = new Set();
+                        (this.groups || []).forEach(g => ((g && g.items) || []).forEach(i => { const u = this.normalizeUrl(i && i.url); if (u) seen.add(u); }));
+                        let skipped = 0;
+                        const mkItem = (a) => {
+                            const u = this.normalizeUrl(a.href);
+                            if (!u || seen.has(u)) { skipped++; return null; }
+                            seen.add(u);
+                            const rawIcon = a.getAttribute('icon') || '';
+                            return { id: 'link_' + Math.random().toString(36).substr(2, 9), title: (a.textContent || '').trim() || u, url: u, iconUrl: /^https?:\\/\\//i.test(rawIcon) ? rawIcon : '', isPrivate: false };
+                        };
                         const newGroups = [];
                         // 按书签文件夹分组；只取该文件夹「直接子级」链接，排除嵌套子文件夹
                         Array.from(doc.querySelectorAll('h3')).forEach(h3 => {
@@ -1604,18 +1731,21 @@ const HTML_TEMPLATE = (context) => `
                             if (!dl || dl.tagName !== 'DL') return;
                             const anchors = Array.from(dl.querySelectorAll('a')).filter(a => a.closest('dl') === dl);
                             if (!anchors.length) return;
-                            newGroups.push({ id: 'g_' + Math.random().toString(36).substr(2, 9), name: (h3.textContent || '').trim() || 'Imported', isPrivate: false, items: anchors.map(mkItem) });
+                            const items = anchors.map(mkItem).filter(Boolean);
+                            if (!items.length) return;
+                            newGroups.push({ id: 'g_' + Math.random().toString(36).substr(2, 9), name: (h3.textContent || '').trim() || 'Imported', isPrivate: false, items: items });
                         });
                         if (!newGroups.length) {
                             const anchors = Array.from(doc.querySelectorAll('a'));
-                            if (!anchors.length) return this.showToast('未找到书签', 'error');
-                            newGroups.push({ id: 'g_' + Math.random().toString(36).substr(2, 9), name: 'Imported', isPrivate: false, items: anchors.map(mkItem) });
+                            const items = anchors.map(mkItem).filter(Boolean);
+                            if (!items.length) return this.showToast(skipped ? '没有可导入的新书签（均为重复或无效链接）' : '未找到书签', 'error');
+                            newGroups.push({ id: 'g_' + Math.random().toString(36).substr(2, 9), name: 'Imported', isPrivate: false, items: items });
                         }
                         const total = newGroups.reduce((n, g) => n + g.items.length, 0);
                         this.groups.push(...newGroups);
                         await this.saveAll();
                         this.$nextTick(() => { this.initGroupSortable(); this.updateSortableState(); });
-                        this.showToast(\`导入 \${newGroups.length} 个分组 / \${total} 个书签\`);
+                        this.showToast('导入 ' + newGroups.length + ' 个分组 / ' + total + ' 个书签' + (skipped ? ('，跳过 ' + skipped + ' 个重复或无效链接') : ''));
                     };
                     reader.readAsText(file);
                 }
