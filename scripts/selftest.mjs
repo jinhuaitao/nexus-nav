@@ -66,6 +66,15 @@ const jsonReq = (path, body, headers = {}) => new Request('https://nav.test' + p
 });
 const originalFetch = globalThis.fetch;
 
+/** 取首页 HTML 中最大的内联脚本（前端 app()）并真实执行，返回 app 实例；调用方负责准备 window/document/localStorage 桩 */
+async function loadPageApp() {
+  const res = await nexus.fetch(new Request('https://nav.test/'), makeEnv(makeR2()));
+  const html = await res.text();
+  const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+  const big = scripts.reduce((a, b) => a.length > b.length ? a : b);
+  return new Function(big + '; return app();')();
+}
+
 // ---------- 1. SSRF 过滤 ----------
 section('1. SSRF 过滤 isSafeTarget');
 await test('放行正常公网地址', () => {
@@ -349,9 +358,20 @@ await test('登录弹窗保持 x-if 按需渲染，且用户名/密码框保留 
   assert.ok(!workerSrc.includes('x-show="modals.login"'));
   assert.ok(workerSrc.includes('autocomplete="username"'));
   assert.ok(workerSrc.includes('autocomplete="current-password"'));
-  assert.ok(workerSrc.includes('autocomplete="new-password"'));
 });
-await test('搜索框防自动填充：无 name、autocomplete=off、忽略标记齐全且有运行时守护', () => {
+await test('设置面板不再使用 type="password"（改用 CSS 遮蔽），避免打开设置时触发密码管理器灌入搜索框', () => {
+  // 页面里不应存在任何静态 type="password" 输入框：唯一的口令框在登录弹窗内，由 :type 动态切换
+  assert.ok(!/<input\b[^>]*\btype="password"/.test(workerSrc), '不应存在静态 type="password" 输入框');
+  const start = workerSrc.lastIndexOf('<template x-if="modals.settings">');
+  const end = workerSrc.indexOf('<div x-show="confirmBox.show"', start);
+  assert.ok(start > 0 && end > start, '应能定位设置面板模板');
+  const settingsBlock = workerSrc.slice(start, end);
+  assert.ok(!/autocomplete="(current|new)-password"/.test(settingsBlock), '设置面板不应带口令类 autocomplete 标注');
+  assert.ok(settingsBlock.includes('secret-input'), '设置面板敏感输入框应使用 .secret-input 遮蔽');
+  assert.ok(workerSrc.includes('.secret-input { -webkit-text-security: disc;'));
+  assert.ok(settingsBlock.includes('pwdReveal') && settingsBlock.includes('tsReveal'), '应提供显示 / 隐藏切换');
+});
+await test('搜索框防自动填充：无 name、autocomplete=off、忽略标记齐全且有常驻运行时守护', () => {
   const tag = (workerSrc.match(/<input x-ref="searchInput"[\s\S]*?>/) || [''])[0];
   assert.ok(tag, '应存在搜索输入框');
   assert.ok(tag.includes('autocomplete="off"'));
@@ -362,11 +382,13 @@ await test('搜索框防自动填充：无 name、autocomplete=off、忽略标�
   // 运行时守护：事件拦截 + 持续轮询 + 生命周期兜底
   assert.ok(workerSrc.includes("searchEl.addEventListener('input', scrubSearch)"));
   assert.ok(workerSrc.includes("searchEl.addEventListener('change', scrubSearch)"));
-  assert.ok(workerSrc.includes("window.addEventListener('pageshow', scrubSearch)"));
-  assert.ok(workerSrc.includes("window.addEventListener('focus', scrubSearch)"));
-  assert.ok(workerSrc.includes('guardTimer'));
-  assert.ok(workerSrc.includes('this._searchTyped'));
+  assert.ok(workerSrc.includes("window.addEventListener('pageshow', () => scrubSearch())"));
+  assert.ok(workerSrc.includes("window.addEventListener('focus', () => scrubSearch())"));
+  assert.ok(workerSrc.includes('this._searchAccepted'));
+  assert.ok(workerSrc.includes('this._searchUserEdit'));
   assert.ok(workerSrc.includes('insertReplacementText'));
+  assert.ok(workerSrc.includes('setInterval(() => { scrubSearch(); }, 400)'), '守护应常驻轮询，不能 60 秒后自动退出');
+  assert.ok(!workerSrc.includes('this._searchTyped'), '守护不应再依赖一次性的 _searchTyped 开关');
   // 其它常驻 DOM 的文本框也要带 autocomplete=off，避免被当成用户名框
   assert.ok(!/<textarea[^>]*x-model="settings\.memo"(?![^>]*autocomplete="off")/.test(workerSrc));
   assert.ok(workerSrc.includes('x-model="linkForm.url" @blur="fetchMetadata()" autocomplete="off"'));
@@ -542,16 +564,13 @@ await test('弹窗带 role="dialog" 与 aria-modal，修改密码 UI 已接入',
   assert.ok(workerSrc.includes('max-w-2xl h-[640px] max-h-[88vh]'), '设置面板应为固定尺寸');
 });
 await test('前端 normalizeUrl 只放行 http/https（真实执行页面脚本，防止模板字符串吞掉正则转义）', async () => {
-  const res = await nexus.fetch(new Request('https://nav.test/'), makeEnv(makeR2()));
-  const html = await res.text();
-  const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-  const big = scripts.reduce((a, b) => a.length > b.length ? a : b);
-  const prev = { window: globalThis.window, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage };
+  const prev = { window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage };
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
-  globalThis.window = {};
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { addEventListener() {}, activeElement: null, visibilityState: 'visible' };
   try {
-    const app = new Function(big + '; return app();')();
+    const app = await loadPageApp();
     assert.equal(app.normalizeUrl('https://example.com'), 'https://example.com/');
     assert.equal(app.normalizeUrl('example.com/a?b=1'), 'https://example.com/a?b=1');
     assert.equal(app.normalizeUrl('localhost:3000'), 'https://localhost:3000/');
@@ -564,7 +583,68 @@ await test('前端 normalizeUrl 只放行 http/https（真实执行页面脚本�
     assert.equal(app.sanitizeLinks(), 2);
     assert.deepEqual(app.groups[0].items.map(i => i.url), ['https://ok.com/', 'https://example.net/']);
   } finally {
-    globalThis.window = prev.window; globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
+    globalThis.window = prev.window; globalThis.document = prev.document;
+    globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
+  }
+});
+await test('搜索框守护：用户输入前 / 后都能回滚自动填充，且不误伤真实输入（v22.11.3 回归）', async () => {
+  const prev = {
+    window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage,
+    setInterval: globalThis.setInterval, setTimeout: globalThis.setTimeout,
+  };
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  const doc = { addEventListener() {}, activeElement: null, visibilityState: 'visible' };
+  globalThis.document = doc;
+  globalThis.setInterval = () => 0;
+  globalThis.setTimeout = () => 0;
+  try {
+    const app = await loadPageApp();
+    const listeners = {};
+    const el = { value: '', addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); } };
+    const fire = (type, evt) => (listeners[type] || []).forEach(fn => fn(evt));
+    app.$refs = { searchInput: el };
+    app.installSearchGuard(el);
+
+    // 1) 打开设置时密码管理器灌值（只改 value 不发事件）→ 轮询回滚
+    el.value = 'admin'; app.search = 'admin';
+    assert.equal(app._scrubSearch(), true);
+    assert.equal(el.value, ''); assert.equal(app.search, '');
+
+    // 2) 自动填充派发 input（inputType=insertReplacementText）→ 当场回滚
+    el.value = 'admin'; app.search = 'admin';
+    fire('input', { type: 'input', isTrusted: true, inputType: 'insertReplacementText' });
+    assert.equal(el.value, ''); assert.equal(app.search, '');
+
+    // 3) 真实输入（聚焦 + 可信 inputType）→ 接受并记为基准值
+    doc.activeElement = el;
+    fire('beforeinput', { type: 'beforeinput', inputType: 'insertText' });
+    el.value = 'g'; app.search = 'g';
+    fire('input', { type: 'input', isTrusted: true, inputType: 'insertText' });
+    assert.equal(el.value, 'g'); assert.equal(app._searchAccepted, 'g');
+
+    // 4) 用户搜过之后，再打开设置被灌值 → 仍回滚到用户输入的内容（旧版 _searchTyped 会放行）
+    doc.activeElement = null;
+    el.value = 'admin'; app.search = 'admin';
+    fire('input', { type: 'input', isTrusted: true, inputType: 'insertReplacementText' });
+    assert.equal(el.value, 'g'); assert.equal(app.search, 'g');
+
+    // 5) 搜索框未聚焦时的 input（即便 inputType=insertText）也不算用户输入
+    el.value = 'injected';
+    fire('input', { type: 'input', isTrusted: true, inputType: 'insertText' });
+    assert.equal(el.value, 'g'); assert.equal(app.search, 'g');
+
+    // 6) clearSearch 同步基准值，之后灌值仍回滚为空
+    app.clearSearch();
+    assert.equal(app.search, ''); assert.equal(app._searchAccepted, '');
+    el.value = 'admin';
+    assert.equal(app._scrubSearch(), true);
+    assert.equal(el.value, ''); assert.equal(app.search, '');
+  } finally {
+    globalThis.window = prev.window; globalThis.document = prev.document;
+    globalThis.localStorage = prev.localStorage; globalThis.sessionStorage = prev.sessionStorage;
+    globalThis.setInterval = prev.setInterval; globalThis.setTimeout = prev.setTimeout;
   }
 });
 

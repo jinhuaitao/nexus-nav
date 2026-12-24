@@ -1,6 +1,6 @@
 {
   "name": "nexus-nav",
-  "version": "22.11.2",
+  "version": "22.11.3",
   "private": true,
   "type": "module",
   "description": "Nexus 智能导航 · Cloudflare Worker + R2",

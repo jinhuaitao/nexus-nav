@@ -1,5 +1,24 @@
 /**
- * Cloudflare Worker Navigation Site v22.11.2 (Fixed Settings Panel Edition)
+ * Cloudflare Worker Navigation Site v22.11.3 (Settings Autofill Fix Edition)
+ *
+ * Changelog (v22.11.3 Settings Autofill Fix Edition):
+ * - [FIX]  「打开系统设置后顶部搜索框被灌入内容」：v22.11 在设置面板「安全」分类新增了
+ *          修改密码的 3 个 type="password" 输入框（加上 Turnstile Secret Key 共 4 个），
+ *          打开设置时 x-if 整块挂载，Chrome 密码管理器立刻扫到密码框（哪怕在 x-show 隐藏的
+ *          分栏里），转而寻找「用户名框」——页面第一个可见文本框就是顶部搜索框，于是账号被
+ *          灌进搜索框。这与 v22.7 的根因完全相同，只是触发点从「页面加载」变成了「打开设置」。
+ *          修法：设置面板内所有敏感输入框（登录密码 / Turnstile Secret Key）一律改为
+ *          type="text" + CSS 遮蔽（.secret-input / -webkit-text-security: disc），
+ *          并补上「显示 / 隐藏」切换；页面源码中不再存在任何静态 type="password"，
+ *          唯一的口令框在登录弹窗内（用户主动打开，且带标准 username 框，浏览器能正确填充）。
+ * - [FIX]  搜索框运行时守护重做：旧版 _searchTyped 一旦置 true 就永久关闭守护、定时器 60 秒后
+ *          也自动停止，导致「搜过一次 / 打开页面一分钟后」再被灌值就完全不管了。
+ *          现在改为记录「用户确认过的搜索词」_searchAccepted：只有可信的用户输入事件
+ *          （inputType 非 insertReplacementText、且搜索框处于聚焦态）才更新基准值，
+ *          其余任何 DOM 值偏离（轮询 / input / change / focus / pageshow / 定时检查）都会被
+ *          回滚到基准值；守护改为常驻（每 400ms 一次字符串比较），不再自动退出。
+ *          新增 clearSearch() 统一处理清空，保证基准值与状态同步。
+ * - [SYNC] 版本号升级为 22.11.3，自测新增「设置面板无 type=password」与守护行为回归测试。
  *
  * Changelog (v22.11.2 Fixed Settings Panel Edition):
  * - [UI]  系统设置面板改为固定尺寸：宽 max-w-2xl（672px）、高 640px（小屏由 max-h-[88vh] 兜底），
@@ -212,7 +231,7 @@
  */
 
 // 🟢 版本号单一来源：页脚、导出备份、Service Worker 缓存名都由它派生
-const APP_VERSION = "22.11.2";
+const APP_VERSION = "22.11.3";
 
 // 🟢 配置区域
 const SITE_ICON = "https://jhtvm.eu.org/rest/2Riuc1k.png"; 
@@ -347,6 +366,12 @@ const HTML_TEMPLATE = (context) => `
 
         .search-input { background: rgba(15, 23, 42, 0.3); border: 1px solid var(--glass-border); color: var(--text-primary); transition: all 0.3s; backdrop-filter: blur(10px); }
         .search-input:focus { background: var(--card-bg); border-color: var(--text-accent); box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25); }
+        /* 🟢 设置面板里的敏感输入框（登录密码 / Turnstile Secret Key）一律用 type="text" + CSS 遮蔽，
+           绝不用 type="password"：Chrome 密码管理器只要在 DOM 里扫到 password 框（哪怕 display:none），
+           就会把它当登录表单并找一个「用户名框」灌值，顶部搜索框首当其冲。
+           这两个类只做视觉遮蔽，浏览器密码管理器完全看不见它们。 */
+        .secret-input { -webkit-text-security: disc; text-security: disc; }
+        .secret-input.secret-reveal { -webkit-text-security: none; text-security: none; }
         .pill-tag { font-size: 11px; font-weight: 600; padding: 4px 14px; background: rgba(255,255,255,0.05); border: 1px solid var(--glass-border); border-radius: 99px; transition: all 0.2s; cursor: pointer; color: var(--text-secondary); }
         .pill-tag.active { background: var(--text-accent); color: white; border-color: transparent; }
         .context-menu { background: var(--modal-bg); border: 1px solid var(--glass-border); border-radius: 12px; padding: 6px; position: fixed; z-index: 9999; min-width: 160px; backdrop-filter: blur(30px); animation: menuPop 0.1s ease-out; }
@@ -472,7 +497,7 @@ const HTML_TEMPLATE = (context) => `
                        data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true"
                        x-model="search" @keydown.enter="doSearch()" @focus="startZenTimer()" @blur="clearZenTimer()" @input="onSearchInput()" :placeholder="getSearchPlaceholder()" class="search-input w-full h-14 pl-14 pr-14 rounded-2xl text-lg outline-none shadow-2xl backdrop-blur-md relative z-10">
                 <div class="absolute left-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 pointer-events-none z-20"><i class="fa-solid fa-magnifying-glass text-lg"></i></div>
-                <div x-show="search" @click="search = ''; $refs.searchInput.focus()" class="absolute right-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 cursor-pointer hover:opacity-100 transition z-20"><i class="fa-solid fa-times"></i></div>
+                <div x-show="search" @click="clearSearch(); $refs.searchInput.focus()" class="absolute right-0 top-0 h-14 w-14 flex items-center justify-center opacity-40 cursor-pointer hover:opacity-100 transition z-20"><i class="fa-solid fa-times"></i></div>
             </div>
         </div>
 
@@ -510,7 +535,7 @@ const HTML_TEMPLATE = (context) => `
             </template>
         </div>
         <div x-show="filteredGroups.length === 0 && !zenMode" class="text-center py-20 opacity-40">
-            <div x-cloak><i class="fa-brands fa-space-awesome text-6xl mb-6 animate-pulse"></i><p class="text-sm tracking-wide" x-text="searchHint"></p><button x-show="isLoggedIn && !search" @click="openGroupModal()" class="mt-6 px-6 py-2 rounded-full bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600 hover:text-white transition text-sm font-bold">开始构建</button><button x-show="search" @click="search=''; updateSortableState(); $refs.searchInput.focus()" class="mt-6 px-6 py-2 rounded-full bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600 hover:text-white transition text-sm font-bold">清空搜索</button></div>
+            <div x-cloak><i class="fa-brands fa-space-awesome text-6xl mb-6 animate-pulse"></i><p class="text-sm tracking-wide" x-text="searchHint"></p><button x-show="isLoggedIn && !search" @click="openGroupModal()" class="mt-6 px-6 py-2 rounded-full bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600 hover:text-white transition text-sm font-bold">开始构建</button><button x-show="search" @click="clearSearch(); $refs.searchInput.focus()" class="mt-6 px-6 py-2 rounded-full bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600 hover:text-white transition text-sm font-bold">清空搜索</button></div>
         </div>
     </main>
     
@@ -697,14 +722,21 @@ const HTML_TEMPLATE = (context) => `
                 </div>
                 <!-- 安全：登录密码 + 人机验证 (Turnstile) -->
                 <div x-show="settingsTab === 'security'" class="space-y-4">
-                    <!-- 登录密码（v22.11）：修改后其他设备上的会话被吊销，当前会话保留 -->
+                    <!-- 登录密码（v22.11）：修改后其他设备上的会话被吊销，当前会话保留。
+                         v22.11.3：这里绝不能用 type="password" —— 打开设置时整块面板由 x-if 挂载，
+                         Chrome 密码管理器一看到密码框就会把页面第一个可见文本框（顶部搜索框）
+                         当成用户名框灌值。改用 type="text" + .secret-input 的 CSS 遮蔽，
+                         浏览器密码管理器完全感知不到这是口令输入。 -->
                     <div class="p-4 rounded-xl bg-gray-500/5 border border-gray-500/10">
-                        <label class="text-xs font-bold uppercase tracking-wider mb-3 block opacity-50" style="color: var(--text-secondary)">登录密码</label>
+                        <div class="flex items-center justify-between mb-3">
+                            <label class="text-xs font-bold uppercase tracking-wider opacity-50" style="color: var(--text-secondary)">登录密码</label>
+                            <button type="button" @click="pwdReveal = !pwdReveal" :aria-pressed="pwdReveal ? 'true' : 'false'" class="flex items-center gap-1 text-[11px] opacity-70 hover:opacity-100 transition" style="color: var(--text-secondary)"><i class="fa-solid" :class="pwdReveal ? 'fa-eye-slash' : 'fa-eye'"></i><span x-text="pwdReveal ? '隐藏密码' : '显示密码'"></span></button>
+                        </div>
                         <div class="space-y-3">
-                            <input type="password" x-model="pwdForm.current" autocomplete="current-password" aria-label="当前密码" placeholder="当前密码" class="search-input w-full p-2.5 rounded-lg text-xs">
+                            <input type="text" x-model="pwdForm.current" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" aria-label="当前密码" placeholder="当前密码" class="search-input secret-input w-full p-2.5 rounded-lg text-xs" :class="{ 'secret-reveal': pwdReveal }">
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                <input type="password" x-model="pwdForm.next" autocomplete="new-password" aria-label="新密码" placeholder="新密码（至少 8 位）" class="search-input w-full p-2.5 rounded-lg text-xs">
-                                <input type="password" x-model="pwdForm.confirm" autocomplete="new-password" aria-label="确认新密码" placeholder="确认新密码" class="search-input w-full p-2.5 rounded-lg text-xs" @keydown.enter="changePassword()">
+                                <input type="text" x-model="pwdForm.next" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" aria-label="新密码" placeholder="新密码（至少 8 位）" class="search-input secret-input w-full p-2.5 rounded-lg text-xs" :class="{ 'secret-reveal': pwdReveal }">
+                                <input type="text" x-model="pwdForm.confirm" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" aria-label="确认新密码" placeholder="确认新密码" class="search-input secret-input w-full p-2.5 rounded-lg text-xs" :class="{ 'secret-reveal': pwdReveal }" @keydown.enter="changePassword()">
                             </div>
                             <div class="flex items-center justify-between gap-3">
                                 <p class="text-[10px] leading-relaxed" style="color: var(--text-secondary)">修改成功后，其他设备上的登录会被强制注销，当前设备保持登录。</p>
@@ -723,11 +755,16 @@ const HTML_TEMPLATE = (context) => `
                             <input type="text" x-model="ts.form.siteKey" autocomplete="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" :placeholder="ts.siteKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
                         </div>
                         <div>
-                            <div class="flex justify-between text-xs mb-1.5" style="color: var(--text-secondary)"><span>Secret Key</span><span x-show="ts.secretKeySet" class="font-mono" x-text="ts.secretKeyMasked"></span></div>
-                            <!-- autocomplete="new-password" 明确告诉浏览器「这是一个新密钥，不是登录口令」：
-                                 既不会被保存的账号自动填充，也不会触发「是否保存密码」的提示条。
-                                 配合三个密码管理器的忽略标记，避免它们往这里塞自动填充图标。 -->
-                            <input type="password" x-model="ts.form.secretKey" autocomplete="new-password" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" :placeholder="ts.secretKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input w-full p-2.5 rounded-lg text-xs font-mono">
+                            <div class="flex justify-between items-center text-xs mb-1.5" style="color: var(--text-secondary)">
+                                <span>Secret Key</span>
+                                <span class="flex items-center gap-2">
+                                    <span x-show="ts.secretKeySet" class="font-mono" x-text="ts.secretKeyMasked"></span>
+                                    <button type="button" @click="tsReveal = !tsReveal" :aria-pressed="tsReveal ? 'true' : 'false'" aria-label="显示或隐藏 Secret Key" title="显示 / 隐藏" class="opacity-70 hover:opacity-100 transition"><i class="fa-solid" :class="tsReveal ? 'fa-eye-slash' : 'fa-eye'"></i></button>
+                                </span>
+                            </div>
+                            <!-- v22.11.3：不用 type="password"（会触发 Chrome 密码管理器把顶部搜索框当用户名框灌值）。
+                                 改为普通文本框 + CSS 遮蔽（.secret-input），并保留密码管理器忽略标记。 -->
+                            <input type="text" x-model="ts.form.secretKey" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-form-type="other" data-lpignore="true" data-1p-ignore data-bwignore="true" data-dashlane-ignore="true" :placeholder="ts.secretKeySet ? '已配置（留空则不修改）' : '0x4AAA...'" class="search-input secret-input w-full p-2.5 rounded-lg text-xs font-mono" :class="{ 'secret-reveal': tsReveal }">
                         </div>
                         <div class="flex items-center justify-between">
                             <span class="text-xs" style="color: var(--text-secondary)">容错模式</span>
@@ -811,6 +848,8 @@ const HTML_TEMPLATE = (context) => `
                 settings: { bgType: 'bing', customBg: '', blur: 0, engine: 'google', customSearchUrl: '', showBgInLight: false, iconSize: 32, layoutWidth: 'center', iconOpacity: 100, cardOpacity: 40, headerOpacity: 75, memo: '' },
                 // 🟢 修改密码表单（v22.11）：只在设置面板打开时渲染，关闭即清空
                 pwdForm: { current: '', next: '', confirm: '' }, pwdSaving: false,
+                // 🟢 设置面板敏感输入框的「显示 / 隐藏」开关（v22.11.3：输入框改用 type=text + CSS 遮蔽）
+                pwdReveal: false, tsReveal: false,
                 engines: [
                     { name: 'Google', val: 'google', icon: 'fa-brands fa-google', url: 'https://www.google.com/search?q=' },
                     { name: 'Bing', val: 'bing', icon: 'fa-brands fa-microsoft', url: 'https://www.bing.com/search?q=' },
@@ -827,8 +866,11 @@ const HTML_TEMPLATE = (context) => `
                 groupSortableInstance: null, 
                 saveDebounceTimer: null, 
                 saveSeq: 0,
-                // 搜索框防自动填充运行时状态：_searchTyped 表示用户已真正开始输入，_scrubSearch 为清理函数
-                _searchTyped: false, _scrubSearch: null,
+                // 搜索框防自动填充运行时状态（v22.11.3 重做）：
+                //   _searchAccepted  = 最近一次「确认来自用户」的搜索词（空串 = 用户没输入过）
+                //   _searchUserEdit  = 本次输入是否由真实用户动作触发（beforeinput / 按键 / 粘贴 / 输入法 / 拖入）
+                //   _scrubSearch     = 回滚函数，DOM 值与基准值不一致且非用户输入时恢复基准值
+                _searchAccepted: '', _searchUserEdit: false, _userEditTimer: null, _scrubSearch: null,
                 // 每个网格的「渲染版本号」。正常排序后不需要动它；
                 // 仅当检测到 Alpine x-for 的重排结果与真实 DOM 不一致时自增，
                 // 让该网格的 x-for key 全部失效并整块重建，保证顺序 100% 正确。
@@ -863,58 +905,77 @@ const HTML_TEMPLATE = (context) => `
                     if(params.get('action') === 'search') setTimeout(() => this.$refs.searchInput.focus(), 500);
                     if(params.get('action') === 'memo') setTimeout(() => { if(this.isLoggedIn) this.modals.memo = true; else this.showToast('请先登录使用便签', 'error'); }, 500);
 
-                    // 🟢 兜底防自动填充（v22.7 初版 → v22.11.1 加固）
-                    // 根因已经在弹窗那边解决掉了：登录框 / 设置面板都改成 <template x-if> 按需渲染，
-                    // 页面常驻 DOM 里不再有 <input type="password">，浏览器（Chrome 密码管理器）
-                    // 就失去了「找用户名框去填」的入口。
+                    // 🟢 兜底防自动填充（v22.7 初版 → v22.11.1 加固 → v22.11.3 重做）
+                    // 根因已经在弹窗侧解决：登录框按需渲染；设置面板里的敏感输入框全部改为
+                    // type="text" + CSS 遮蔽（.secret-input），页面源码中不存在任何静态 type="password"。
                     // 但个别浏览器 / 密码管理器 / 扩展会在页面稳定之后才灌值（甚至聚焦瞬间才灌），
                     // 绕过静态属性（autocomplete=off / data-lpignore / data-1p-ignore ...）的防护，
-                    // 所以这里再补一道运行时保险：只要搜索框在「用户真正开始输入」之前出现非空内容，
-                    // 就一律判定为自动填充并抹掉（连同 Alpine 状态一起复位，避免 x-model 把脏值带进筛选）。
-                    // 判定「用户输入」只认真正产生内容的动作：按键、粘贴、输入法组合、拖入、用户 beforeinput；
-                    // 单纯点击 / 聚焦不算 —— 密码管理器在聚焦瞬间灌进来的值同样会被抹掉。
+                    // 所以这里再补一道常驻的运行时保险，逻辑见 installSearchGuard()。
                     // 注意：登录框里的账号密码不做同样处理 —— 那是用户主动打开弹窗时
                     // 浏览器替他填的，属于正常便利功能；弹窗关闭后 DOM 整体销毁，不会残留。
-                    this._searchTyped = false;
                     const searchEl = this.$refs.searchInput;
-                    if (searchEl) {
-                        const markTyped = () => { this._searchTyped = true; };
-                        searchEl.addEventListener('keydown', (e) => {
-                            if (!e) return;
-                            if (e.isComposing || e.keyCode === 229 || (typeof e.key === 'string' && e.key.length === 1) || e.key === 'Backspace' || e.key === 'Delete') markTyped();
-                        }, { passive: true });
-                        ['paste', 'compositionstart', 'drop'].forEach(ev => searchEl.addEventListener(ev, markTyped, { passive: true }));
-                        // Chrome 自动填充派发的 input 事件 inputType 是 insertReplacementText，不能算用户输入
-                        searchEl.addEventListener('beforeinput', (e) => { if (e && e.inputType !== 'insertReplacementText') markTyped(); }, { passive: true });
-
-                        const scrubSearch = () => {
-                            if (this._searchTyped) return false;
-                            const el = this.$refs.searchInput;
-                            if (!el) return false;
-                            let cleared = false;
-                            if (el.value) { el.value = ''; cleared = true; }
-                            if (this.search) { this.search = ''; cleared = true; }
-                            if (cleared) this.updateSortableState();
-                            return cleared;
-                        };
-                        this._scrubSearch = scrubSearch;
-                        // 自动填充通常会派发 input / change：当场抹掉，避免筛选结果闪一下
-                        searchEl.addEventListener('input', scrubSearch);
-                        searchEl.addEventListener('change', scrubSearch);
-                        // 只改 value 不发事件的实现：多时间点轮询 + 持续守护
-                        [200, 800, 2000].forEach(t => setTimeout(scrubSearch, t));
-                        window.addEventListener('load', scrubSearch);
-                        window.addEventListener('pageshow', scrubSearch);
-                        window.addEventListener('focus', scrubSearch);
-                        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scrubSearch(); });
-                        const guardStart = Date.now();
-                        const guardTimer = setInterval(() => {
-                            if (this._searchTyped || Date.now() - guardStart > 60000) { clearInterval(guardTimer); return; }
-                            scrubSearch();
-                        }, 400);
-                    }
+                    if (searchEl) this.installSearchGuard(searchEl);
 
                     this.$nextTick(() => { this.initGroupSortable(); this.updateSortableState(); this.status.loading = false; });
+                },
+
+                // 🟢 搜索框防自动填充运行时守护（v22.11.3 重做）
+                // 旧版（v22.11.1）有两个缺口：
+                //   1) _searchTyped 一旦置 true 就永久关闭守护 —— 用户搜过一次之后再打开设置被灌值就没人管了；
+                //   2) 守护定时器 60 秒后自动停止 —— 打开页面一分钟后同样失效。
+                // 新版改为「基准值」模型：_searchAccepted 记录用户确认过的搜索词（初始为空串），
+                // 只有可信的用户输入事件（搜索框处于聚焦态、且 inputType 不是 insertReplacementText）
+                // 才更新基准值；其余任何来源导致的 DOM 值偏离都会被回滚到基准值（含 x-model 状态）。
+                // 守护常驻，每 400ms 只做一次字符串比较，开销可忽略。
+                installSearchGuard(searchEl) {
+                    this._searchAccepted = '';
+                    this._searchUserEdit = false;
+                    const markUserEdit = () => {
+                        this._searchUserEdit = true;
+                        // 按键后没有产生 input（如 Ctrl+A、死键）时尽快复位，避免把下一次灌值误判为用户输入
+                        if (this._userEditTimer) clearTimeout(this._userEditTimer);
+                        this._userEditTimer = setTimeout(() => { this._searchUserEdit = false; }, 0);
+                    };
+                    searchEl.addEventListener('keydown', (e) => {
+                        if (!e) return;
+                        if (e.ctrlKey || e.metaKey || e.altKey) return;
+                        if (e.isComposing || e.keyCode === 229 || (typeof e.key === 'string' && e.key.length === 1) || e.key === 'Backspace' || e.key === 'Delete') markUserEdit();
+                    }, { passive: true });
+                    ['paste', 'compositionstart', 'drop'].forEach(ev => searchEl.addEventListener(ev, markUserEdit, { passive: true }));
+                    // Chrome 自动填充派发的 beforeinput 的 inputType 是 insertReplacementText，不能算用户输入
+                    searchEl.addEventListener('beforeinput', (e) => { if (e && e.inputType && e.inputType !== 'insertReplacementText') markUserEdit(); }, { passive: true });
+
+                    const scrubSearch = (e) => {
+                        const el = this.$refs.searchInput;
+                        if (!el) return false;
+                        const focused = typeof document !== 'undefined' && document.activeElement === el;
+                        const evtIsUser = !!(focused && e && e.type === 'input' && e.isTrusted && typeof e.inputType === 'string' && e.inputType && e.inputType !== 'insertReplacementText');
+                        const userEdit = this._searchUserEdit || evtIsUser;
+                        this._searchUserEdit = false;
+                        if (userEdit) { this._searchAccepted = el.value; return false; }
+                        // 非用户输入：DOM 值必须与基准值一致，否则判定为自动填充并回滚
+                        if (el.value === this._searchAccepted) {
+                            if (this.search !== this._searchAccepted) this.search = this._searchAccepted;
+                            return false;
+                        }
+                        const hadValue = !!el.value || !!this.search;
+                        el.value = this._searchAccepted;
+                        this.search = this._searchAccepted;
+                        if (hadValue) this.updateSortableState();
+                        return true;
+                    };
+                    this._scrubSearch = scrubSearch;
+                    // 自动填充通常会派发 input / change：当场回滚，避免筛选结果闪一下
+                    searchEl.addEventListener('input', scrubSearch);
+                    searchEl.addEventListener('change', scrubSearch);
+                    // 只改 value 不发事件的实现：多时间点轮询 + 常驻守护
+                    [200, 800, 2000].forEach(t => setTimeout(() => scrubSearch(), t));
+                    window.addEventListener('load', () => scrubSearch());
+                    window.addEventListener('pageshow', () => scrubSearch());
+                    window.addEventListener('focus', () => scrubSearch());
+                    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scrubSearch(); });
+                    setInterval(() => { scrubSearch(); }, 400);
+                    return scrubSearch;
                 },
 
                 // 🟢 AUTO-SANITIZER: Fixes legacy corrupt data automatically
@@ -971,13 +1032,13 @@ const HTML_TEMPLATE = (context) => `
                 handleKeydown(e) {
                     if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA') {
                         if (e.key === 'Escape') {
-                            if (document.activeElement === this.$refs.searchInput && this.search) { this.search = ''; this.updateSortableState(); }
+                            if (document.activeElement === this.$refs.searchInput && this.search) this.clearSearch();
                             document.activeElement.blur(); this.closeAllModals();
                         }
                         return;
                     }
                     if (e.key === '/') { e.preventDefault(); this.$refs.searchInput.focus(); }
-                    if (e.key === 'Escape') { this.closeAllModals(); this.zenMode = false; if(this.search){ this.search = ''; this.updateSortableState(); } if(this.editMode) this.toggleEditMode(); }
+                    if (e.key === 'Escape') { this.closeAllModals(); this.zenMode = false; if(this.search) this.clearSearch(); if(this.editMode) this.toggleEditMode(); }
                     if (e.key === 'Z' && e.shiftKey) { this.toggleZen(); }
                     if (e.key === 'N' && e.shiftKey && this.isLoggedIn) { this.modals.memo = true; }
                 },
@@ -1006,10 +1067,12 @@ const HTML_TEMPLATE = (context) => `
                 startZenTimer() { if (this.zenMode || this.search) return; this.clearZenTimer(); this.zenTimer = setTimeout(() => { if (!this.zenMode && !this.search && document.activeElement === this.$refs.searchInput) { this.zenMode = true; } }, 3000); },
                 clearZenTimer() { if (this.zenTimer) { clearTimeout(this.zenTimer); this.zenTimer = null; } },
                 onSearchInput() {
-                    // 用户尚未真正输入却出现内容（自动填充派发的 input）：立刻抹掉，不进入筛选
-                    if (!this._searchTyped && typeof this._scrubSearch === 'function' && this._scrubSearch()) return;
+                    // 非用户动作导致的输入（自动填充派发的 input）：立刻回滚，不进入筛选
+                    if (typeof this._scrubSearch === 'function' && this._scrubSearch()) return;
                     this.clearZenTimer(); this.updateSortableState();
                 },
+                // 🟢 统一清空搜索（v22.11.3）：同步重置守护基准值，避免轮询把刚清掉的内容又当自动填充处理
+                clearSearch() { this._searchAccepted = ''; this.search = ''; this.updateSortableState(); },
 
                 setEngine(val) { this.settings.engine = val; this.saveSettings(); },
 
@@ -1480,7 +1543,7 @@ const HTML_TEMPLATE = (context) => `
                 dismissTsWarning() { this.tsWarning = ''; try { sessionStorage.removeItem('nexus_ts_warning'); } catch (e) {} },
 
                 // 🟢 Turnstile：设置页配置
-                openSettings() { this.settingsTab = 'appearance'; this.pwdForm = { current: '', next: '', confirm: '' }; this.modals.settings = true; this.loadTurnstile(); },
+                openSettings() { this.settingsTab = 'appearance'; this.pwdForm = { current: '', next: '', confirm: '' }; this.pwdReveal = false; this.tsReveal = false; this.modals.settings = true; this.loadTurnstile(); },
                 computeTsBadge() {
                     if (this.ts.emergencyOff) { this.ts.badgeText = '已应急关闭'; this.ts.badgeClass = 'border-red-500/30 text-red-400'; return; }
                     if (this.ts.enabled) { this.ts.badgeText = this.ts.source === 'env' ? '已启用（环境变量）' : '已启用'; this.ts.badgeClass = 'border-emerald-500/30 text-emerald-400'; return; }

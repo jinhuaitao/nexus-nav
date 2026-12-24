@@ -5,10 +5,10 @@
 **部署在 Cloudflare Worker 上的个人导航站**  
 分组书签 · 即时搜索 · 快速便签 · 玻璃拟态外观 · 安全加固
 
-[![Version](https://img.shields.io/badge/version-22.11.2-6366f1?style=flat-square)](package.json)
+[![Version](https://img.shields.io/badge/version-22.11.3-6366f1?style=flat-square)](package.json)
 [![Runtime](https://img.shields.io/badge/runtime-Cloudflare%20Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Storage](https://img.shields.io/badge/storage-R2%20Bucket-0ea5e9?style=flat-square)](https://developers.cloudflare.com/r2/)
-[![Tests](https://img.shields.io/badge/tests-47%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
+[![Tests](https://img.shields.io/badge/tests-49%20passed-10b981?style=flat-square)](scripts/selftest.mjs)
 
 </div>
 
@@ -143,6 +143,7 @@
 | 会话令牌 | 服务端 32 字节随机令牌，R2 只存 `sha256(token)`，30 天过期，登出即吊销 |
 | 登录限流 | 同 IP 10 分钟失败 8 次临时锁定（429），成功即清零 |
 | 页面安全 | 每请求随机 nonce 的 CSP、`frame-ancestors 'none'`、HSTS、Permissions-Policy、Alpine / Sortable / FontAwesome 的 SRI、无内联事件处理器 |
+| 防自动填充 | 页面不常驻任何 `type="password"`：登录弹窗按需渲染；设置面板的登录密码 / Turnstile Secret Key 使用 `type="text"` + CSS 遮蔽（`.secret-input`）并带显示切换；搜索框另有常驻运行时守护，非用户输入导致的赋值会回滚到用户确认过的搜索词 |
 | 元数据抓取 | `/api/meta` 需登录 + 限流；URL ≤ 2048 字符；逐跳校验重定向（≤ 3 跳）；仅解析 HTML，响应体超 512 KB 截断；图标只接受 http/https |
 | SSRF 防护 | 仅放行 http/https，拦截 localhost、内网与保留地址段；IPv6 仅允许全球单播 `2000::/3`；补充 `.localdomain` / `.svc` / `.cluster.local` / `192.88.99.0/24` |
 | 私密内容 | 匿名读取过滤私有分组 / 链接，不下发便签 `memo`；API 无通配 CORS，全部 `no-store`；404 同样带安全头 |
@@ -161,7 +162,7 @@ nexus-nav-main/
 ├── package.json          # deploy / dev / ensure-r2 / test / check
 ├── scripts/
 │   ├── ensure-r2.mjs     # 部署前幂等建桶
-│   └── selftest.mjs      # 47 项零依赖自测
+│   └── selftest.mjs      # 49 项零依赖自测
 └── README.md
 ```
 
@@ -202,11 +203,11 @@ nexus-nav-main/
 npm install       # 安装 wrangler
 npm run dev       # 本地启动 wrangler dev
 npm run deploy    # 自动建桶并部署
-npm test          # 运行 47 项自测断言（零依赖、无需网络）
+npm test          # 运行 49 项自测断言（零依赖、无需网络）
 npm run check     # wrangler 干跑校验
 ```
 
-自测覆盖（47 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、搜索框防自动填充不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）。
+自测覆盖（49 项）：SSRF 过滤（含 IPv4 映射 IPv6 绕过与新增保留域名）、PBKDF2 与旧格式升级、修改密码与多会话吊销、会话哈希存储 / 过期 / 吊销 / 清理、setup 与 login 限流、Turnstile 严格 / 宽松 / 降级、匿名数据过滤、`/api/meta` 鉴权与重定向拦截、损坏 R2 数据容错、JSON 体与 4MB 字节级限制、CSP / nonce / SRI / HSTS / Permissions-Policy / 无 CORS、登录弹窗不变量、设置面板无 `type="password"` 不变量、搜索框防自动填充不变量与版本一致性；并会真实执行页面脚本验证前端 `normalizeUrl` 白名单（防止模板字符串吞掉正则转义）与搜索框守护的回滚行为（自动填充前后、非聚焦注入、清空后重灌）。
 
 ---
 
@@ -224,7 +225,8 @@ npm run check     # wrangler 干跑校验
 
 <details>
 <summary><b>搜索框被自动填充了账号？</b></summary>
-<br>v22.7 已修复根因：登录与设置弹窗改为按需渲染，页面在未打开弹窗时不存在任何密码框；搜索框补齐防填充属性并刻意不加 `name`。v22.11.1 进一步加固：运行时守护覆盖 `input` / `change` / `load` / `pageshow` / `focus` / `visibilitychange`，并在用户真正输入前每 400ms 检查一次（最长 60 秒）；只有真实按键、粘贴、输入法组合、拖入才算用户输入，点击聚焦不算，密码管理器在聚焦瞬间灌入的值同样会被抹掉。修改弹窗时请保持 `<template x-if="modals.login">` 与 `autocomplete` 标注（已写入自测）。
+<br>v22.11.3 已修复「打开系统设置后搜索框被灌值」：v22.11 在设置面板「安全」分类新增的修改密码输入框（加上 Turnstile Secret Key 共 4 个 `type="password"`）会在打开设置的瞬间进入 DOM，Chrome 密码管理器扫到密码框后会把页面第一个可见文本框（顶部搜索框）当「用户名框」填充。现在设置面板内所有敏感输入框都改为 `type="text"` + CSS 遮蔽（`.secret-input`）并带显示/隐藏切换，页面源码中不存在任何静态 `type="password"`；唯一的口令框在登录弹窗内（用户主动打开，且带标准 `autocomplete="username"` 框，浏览器会填对地方）。
+<br>运行时守护（v22.11.3 重做）常驻且不再自动退出：只有「搜索框聚焦 + 可信输入事件（`inputType` 不是 `insertReplacementText`）」才更新基准搜索词，其余任何 DOM 值偏离（轮询 / `input` / `change` / `focus` / `pageshow` / `visibilitychange`）都会回滚到基准值；因此用户搜过一次之后再打开设置被灌值同样会被清掉。修改弹窗时请保持 `<template x-if="modals.login">`、`autocomplete` 标注与设置面板无 `type="password"`（均已写入自测）。
 </details>
 
 <details>
@@ -253,6 +255,7 @@ npm run check     # wrangler 干跑校验
 
 | 版本 | 主题 | 摘要 |
 | --- | --- | --- |
+| **v22.11.3** | 设置防填充 | 修复「打开设置后搜索框被灌入账号」：设置面板密码框全部改为 `type="text"` + CSS 遮蔽（页面无静态 `type="password"`），并加显示/隐藏切换；搜索框守护改为常驻 + 基准值回滚，不再因用户输入过一次或 60 秒超时失效 |
 | **v22.11.2** | 设置面板 | 系统设置改为固定尺寸（宽 672px / 高 640px，小屏 88vh 封顶），切换分类不跳动，内容区独立滚动 |
 | **v22.11.1** | 防填充加固 | 搜索框运行时守护升级为「事件拦截 + 持续检查（60 秒）」，覆盖 input / change / focus / pageshow / visibilitychange；其它常驻文本框补齐 autocomplete=off 与密码管理器忽略标记 |
 | **v22.11** | 密码与可靠性 | 应用内修改密码并吊销其他会话；统一 JSON 体校验与 4MB 字节级限制；损坏数据容错；保存失败提示与自动重试；链接仅允许 http/https；HSTS / Permissions-Policy；弹窗无障碍属性 |
